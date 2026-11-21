@@ -1,178 +1,145 @@
 
 import re
-import sqlite3
 
-DB_NAME = "assistant.db"
-
-
-def get_incomplete_quotations():
-
-    connection = sqlite3.connect(DB_NAME)
-    connection.row_factory = sqlite3.Row
-    cursor = connection.cursor()
-
-    query = """
-        SELECT
-            q.id,
-            q.supplier_id,
-            COALESCE(s.company_name, s.supplier_name, q.supplier)
-                AS supplier_name,
-            q.material,
-            q.quantity_kg,
-            q.price_per_kg,
-            q.gst,
-            q.gst_rate,
-            q.transport,
-            q.original_message,
-            q.created
-        FROM quotations q
-        LEFT JOIN suppliers s
-            ON q.supplier_id = s.id
-        ORDER BY q.id DESC
-    """
-
-    cursor.execute(query)
-    quotations = cursor.fetchall()
-
-    connection.close()
-
-    return quotations
+from quotation_service import get_all_quotations
 
 
-def has_delivery_information(message):
-
-    if not message:
-        return False
-
-    text = message.lower()
-
-    delivery_patterns = [
-        r"\bdelivery\b",
-        r"\bdeliver(?:y|ed)?\b",
-        r"\bdispatch(?:ed)?\b",
-        r"\bready\s+in\b",
-        r"\bwithin\s+\d+\s+days?\b",
-        r"\b\d+\s+days?\s+(?:delivery|dispatch)\b",
-    ]
-
-    for pattern in delivery_patterns:
-
-        if re.search(pattern, text):
-            return True
-
-    return False
+# FACTORYMATE SUPPLIER FOLLOW-UP ASSISTANT
 
 
-def identify_missing_information(quotation):
+def identify_missing_details(quotation):
 
     missing = []
 
-    gst_status = quotation["gst"]
+    gst = (quotation["gst"] or "").strip().lower()
 
-    if not gst_status or gst_status.lower() in ("unknown", "none"):
+    if not gst or gst == "unknown":
 
         missing.append("GST status")
 
-    elif gst_status.lower() == "extra" and quotation["gst_rate"] is None:
+    elif gst == "extra" and quotation["gst_rate"] is None:
 
         missing.append("GST rate")
 
     if quotation["transport"] is None:
 
-        missing.append("transportation charges")
+        missing.append("Transport charges")
 
-    original_message = quotation["original_message"]
+    original_message = quotation["original_message"] or ""
 
-    if not has_delivery_information(original_message):
+    delivery_patterns = [
+        r"delivery\s+in\s+\d+\s+days?",
+        r"within\s+\d+\s+days?",
+        r"dispatch\s+in\s+\d+\s+days?",
+        r"delivery\s+by\s+\d{1,2}[-/]\d{1,2}[-/]\d{2,4}"
+    ]
 
-        missing.append("expected delivery date")
+    delivery_found = any(
+        re.search(pattern, original_message, re.IGNORECASE)
+        for pattern in delivery_patterns
+    )
+
+    if not delivery_found:
+
+        missing.append("Expected delivery date")
 
     return missing
 
 
-def create_followup_message(supplier, material, missing):
+def create_followup_message(quotation, missing):
 
-    details = ", ".join(missing)
+    supplier = quotation["supplier"]
+    material = quotation["material"]
 
     message = (
-        f"Hello {supplier},\n\n"
-        f"Thank you for sharing your quotation for {material}.\n\n"
-        f"Could you please confirm the following details: "
-        f"{details}?\n\n"
-        f"Thank you."
+        "Hello " + str(supplier) + ",\n\n"
+        "Thank you for sharing your quotation for "
+        + str(material) + ".\n\n"
+        "Could you please confirm the following details?\n"
+    )
+
+    for detail in missing:
+
+        message += "- " + detail + "\n"
+
+    message += (
+        "\nPlease share these details so we can review "
+        "your quotation accurately.\n\n"
+        "Thank you."
     )
 
     return message
 
 
-def review_followups():
+def main():
 
-    print("\nFACTORYMATE - SUPPLIER FOLLOW-UP ASSISTANT")
-    print("SAMPLE / TEST DATA — NOT REAL SUPPLIER RESPONSES")
+    print("\n" + "=" * 50)
+    print("       FACTORYMATE FOLLOW-UP ASSISTANT")
+    print("=" * 50)
 
-    quotations = get_incomplete_quotations()
+    quotations = get_all_quotations()
 
     if not quotations:
 
-        print("\nNo quotations found in the database.")
+        print("\nNo quotations available.")
         return
 
-    incomplete_count = 0
+    print("\nFOLLOW-UP REVIEW")
+    print("SOURCE: SHARED QUOTATION SERVICE")
+    print("NOTE: SAMPLE / TEST DATA MAY BE PRESENT")
+
+    found_followups = False
 
     for quotation in quotations:
 
-        missing = identify_missing_information(quotation)
+        missing = identify_missing_details(quotation)
 
         if not missing:
             continue
 
-        incomplete_count += 1
+        found_followups = True
 
-        supplier = quotation["supplier_name"] or "Unknown Supplier"
-        material = quotation["material"] or "Unknown Material"
+        print("\n" + "-" * 45)
 
-        print("\n================================")
-        print(f"Quotation ID: {quotation['id']}")
-        print(f"Supplier: {supplier}")
-        print(f"Material: {material}")
-        print(f"Quantity: {quotation['quantity_kg']} kg")
-        print(f"Price: ₹{quotation['price_per_kg']}/kg")
+        print("Quotation ID:", quotation["id"])
+        print("Supplier:", quotation["supplier"])
+        print("Material:", quotation["material"])
 
         if quotation["supplier_id"] is None:
 
-            print("\nSUPPLIER VERIFICATION: NOT REGISTERED")
-            print("Warning: Verify supplier identity before contacting.")
+            print("WARNING: Supplier is UNREGISTERED / UNVERIFIED")
 
         else:
 
-            print("\nSUPPLIER VERIFICATION: REGISTERED")
+            print("Supplier status: REGISTERED")
 
-        print("\nMISSING INFORMATION:")
+        print("\nMissing details:")
 
-        for item in missing:
+        for detail in missing:
 
-            print(f"- {item}")
+            print("-", detail)
 
         draft = create_followup_message(
-            supplier,
-            material,
+            quotation,
             missing
         )
 
-        print("\nFOLLOW-UP MESSAGE DRAFT:")
-        print("------------------------")
+        print("\nDRAFT FOLLOW-UP MESSAGE")
+        print("-" * 30)
         print(draft)
 
-        print("\nSTATUS: Waiting for owner review.")
-        print("No message has been sent.")
+        print("\nSTATUS: Draft only. Not sent.")
 
-    if incomplete_count == 0:
+    if not found_followups:
 
-        print("\nAll quotations have the required information.")
+        print("\nAll quotations have the required details.")
 
-    print(f"\nTotal incomplete quotations: {incomplete_count}")
+    print("\n" + "=" * 50)
+    print("FOLLOW-UP REVIEW COMPLETED")
+    print("No messages were sent.")
+    print("=" * 50)
 
 
 if __name__ == "__main__":
 
-    review_followups()
+    main()

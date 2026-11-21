@@ -1,7 +1,6 @@
 
 import logging
 import os
-import sqlite3
 
 from telegram.ext import (
     ApplicationBuilder,
@@ -10,6 +9,10 @@ from telegram.ext import (
     filters
 )
 
+from database import initialize_database
+from supplier_service import get_supplier_by_telegram_id
+from quotation_service import save_quotation as save_quotation_service
+from message_service import save_message
 from quote_parser import extract_quote
 
 
@@ -27,158 +30,63 @@ if not TOKEN:
 os.makedirs("media", exist_ok=True)
 
 
-# DATABASE CONNECTION
+# INITIALIZE SHARED DATABASE
 
-db = sqlite3.connect(
-    "assistant.db",
-    check_same_thread=False
-)
+initialize_database()
 
 
-# CREATE TABLES
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS messages(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER,
-    direction TEXT,
-    kind TEXT,
-    text TEXT,
-    file_path TEXT,
-    created TEXT DEFAULT CURRENT_TIMESTAMP
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS quotations(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER,
-    supplier TEXT,
-    material TEXT,
-    quantity_kg REAL,
-    price_per_kg REAL,
-    gst TEXT,
-    gst_rate REAL,
-    transport REAL,
-    original_message TEXT,
-    created TEXT DEFAULT CURRENT_TIMESTAMP
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS suppliers(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    supplier_name TEXT NOT NULL,
-    company_name TEXT,
-    phone_number TEXT UNIQUE,
-    telegram_chat_id INTEGER UNIQUE,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-)
-""")
-
-db.commit()
-
-
-# DATABASE COLUMN MIGRATION
-
-def ensure_column(table, column, definition):
-
-    cursor = db.execute(
-        f"PRAGMA table_info({table})"
-    )
-
-    existing_columns = [
-        row[1] for row in cursor.fetchall()
-    ]
-
-    if column not in existing_columns:
-        db.execute(
-            f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
-        )
-        db.commit()
-
-
-ensure_column("quotations", "supplier_id", "INTEGER")
-ensure_column("quotations", "telegram_chat_id", "INTEGER")
-
-
-# SAVE MESSAGES
+# SAVE MESSAGES USING SHARED SERVICE
 
 def save(chat_id, direction, kind, text=None, file_path=None):
 
-    db.execute(
-        """
-        INSERT INTO messages
-        (chat_id, direction, kind, text, file_path)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (chat_id, direction, kind, text, file_path)
+    return save_message(
+        chat_id=chat_id,
+        direction=direction,
+        kind=kind,
+        text=text,
+        file_path=file_path
     )
-
-    db.commit()
 
 
 # FIND REGISTERED SUPPLIER
 
 def find_supplier_by_telegram_id(chat_id):
 
-    cursor = db.execute(
-        """
-        SELECT id, supplier_name, company_name
-        FROM suppliers
-        WHERE telegram_chat_id = ?
-        """,
-        (chat_id,)
-    )
-
-    return cursor.fetchone()
+    return get_supplier_by_telegram_id(chat_id)
 
 
-# SAVE QUOTATION
+# SAVE QUOTATION USING SHARED SERVICE
 
 def save_quotation(chat_id, supplier, quote, original_message):
 
-    supplier_id = supplier[0] if supplier else None
-
     if supplier:
-        supplier_name = supplier[2] or supplier[1]
+
+        supplier_id = supplier["id"]
+
+        supplier_name = (
+            supplier["company_name"]
+            or supplier["supplier_name"]
+        )
+
     else:
+
+        supplier_id = None
+
         supplier_name = "Unregistered Telegram account"
 
-    db.execute(
-        """
-        INSERT INTO quotations
-        (
-            chat_id,
-            supplier,
-            material,
-            quantity_kg,
-            price_per_kg,
-            gst,
-            gst_rate,
-            transport,
-            original_message,
-            supplier_id,
-            telegram_chat_id
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            chat_id,
-            supplier_name,
-            quote["material"],
-            quote["quantity_kg"],
-            quote["price_per_kg"],
-            quote["gst"],
-            quote["gst_rate"],
-            quote["transport"],
-            original_message,
-            supplier_id,
-            chat_id
-        )
+    return save_quotation_service(
+        supplier=supplier_name,
+        material=quote["material"],
+        quantity_kg=quote["quantity_kg"],
+        price_per_kg=quote["price_per_kg"],
+        gst=quote.get("gst"),
+        gst_rate=quote.get("gst_rate"),
+        transport=quote.get("transport"),
+        original_message=original_message,
+        supplier_id=supplier_id,
+        chat_id=chat_id,
+        telegram_chat_id=chat_id
     )
-
-    db.commit()
 
 
 # TELEGRAM ACCOUNT ID COMMAND
@@ -209,8 +117,14 @@ async def on_text(update, context):
     supplier = find_supplier_by_telegram_id(m.chat_id)
 
     if supplier:
-        supplier_name = supplier[2] or supplier[1]
+
+        supplier_name = (
+            supplier["company_name"]
+            or supplier["supplier_name"]
+        )
+
     else:
+
         supplier_name = "Unregistered Telegram account"
 
     quote = extract_quote(supplier_name, m.text)
@@ -229,10 +143,13 @@ async def on_text(update, context):
         )
 
         if supplier:
+
             identity_message = (
                 "Registered supplier: " + supplier_name
             )
+
         else:
+
             identity_message = (
                 "Supplier account is not registered yet.\n"
                 "Your quotation is saved as unverified."
@@ -337,5 +254,6 @@ app.add_handler(
 
 
 if __name__ == "__main__":
+
     print("FACTORYMATE TELEGRAM BOT STARTING...")
     app.run_polling()

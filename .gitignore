@@ -1,4 +1,3 @@
-
 # Python temporary files
 __pycache__/
 *.py[cod]
@@ -24,6 +23,9 @@ media/
 
 # Local price history and test records
 supplier_price_history.json
+
+# Phase 2 local backup files
+*_phase2_backup.py
 
 # Editor and operating system files
 .vscode/

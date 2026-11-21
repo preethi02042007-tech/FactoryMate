@@ -1,225 +1,246 @@
 
-import sqlite3
-from datetime import datetime
+from supplier_service import get_all_suppliers
+from performance_service import (
+    record_performance,
+    get_supplier_performance,
+    get_reliability_report
+)
 
-DB_NAME = "assistant.db"
 
-
-def connect_database():
-
-    connection = sqlite3.connect(DB_NAME)
-    connection.row_factory = sqlite3.Row
-
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS supplier_performance (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            supplier_id INTEGER NOT NULL,
-            delivery_status TEXT NOT NULL,
-            quality_issue INTEGER NOT NULL,
-            notes TEXT,
-            recorded_at TEXT NOT NULL,
-            FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
-        )
-    """)
-
-    connection.commit()
-
-    return connection
+# FACTORYMATE SUPPLIER RELIABILITY TRACKER
 
 
 def view_suppliers():
 
-    connection = connect_database()
-
-    suppliers = connection.execute("""
-        SELECT id, company_name, supplier_name
-        FROM suppliers
-        ORDER BY id
-    """).fetchall()
-
-    connection.close()
-
     print("\nREGISTERED SUPPLIERS")
 
+    suppliers = get_all_suppliers()
+
     if not suppliers:
-        print("No suppliers registered.")
+
+        print("No registered suppliers found.")
         return
 
     for supplier in suppliers:
 
-        name = supplier["company_name"] or supplier["supplier_name"]
+        print("\nSupplier ID:", supplier["id"])
+        print("Contact:", supplier["supplier_name"])
+        print("Company:", supplier["company_name"])
 
-        print(f"ID: {supplier['id']} | Supplier: {name}")
 
+def record_supplier_performance():
 
-def record_performance():
+    print("\nRECORD SUPPLIER PERFORMANCE")
 
-    view_suppliers()
+    suppliers = get_all_suppliers()
+
+    if not suppliers:
+
+        print("No registered suppliers available.")
+        return
+
+    print("\nAVAILABLE SUPPLIERS")
+
+    for supplier in suppliers:
+
+        print(
+            "ID:", supplier["id"],
+            "| Company:", supplier["company_name"],
+            "| Contact:", supplier["supplier_name"]
+        )
 
     try:
-        supplier_id = int(input("\nEnter supplier ID: "))
 
-    except ValueError:
-        print("ERROR: Enter a valid supplier ID.")
-        return
-
-    connection = connect_database()
-
-    supplier = connection.execute("""
-        SELECT id
-        FROM suppliers
-        WHERE id = ?
-    """, (supplier_id,)).fetchone()
-
-    if not supplier:
-        print("Supplier not found.")
-        connection.close()
-        return
-
-    print("\nDELIVERY STATUS")
-    print("1. Delivered on time")
-    print("2. Delayed")
-
-    delivery_choice = input("Choose an option: ").strip()
-
-    if delivery_choice not in ("1", "2"):
-        print("Invalid delivery choice.")
-        connection.close()
-        return
-
-    delivery_status = (
-        "On Time" if delivery_choice == "1" else "Delayed"
-    )
-
-    print("\nQUALITY CHECK")
-    print("1. No quality issue")
-    print("2. Quality issue reported")
-
-    quality_choice = input("Choose an option: ").strip()
-
-    if quality_choice not in ("1", "2"):
-        print("Invalid quality choice.")
-        connection.close()
-        return
-
-    quality_issue = 1 if quality_choice == "2" else 0
-
-    notes = input("\nAdditional notes (press Enter to skip): ").strip()
-
-    recorded_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    connection.execute("""
-        INSERT INTO supplier_performance (
-            supplier_id,
-            delivery_status,
-            quality_issue,
-            notes,
-            recorded_at
+        supplier_id = int(
+            input("\nEnter supplier ID: ").strip()
         )
-        VALUES (?, ?, ?, ?, ?)
-    """, (
-        supplier_id,
-        delivery_status,
-        quality_issue,
-        notes,
-        recorded_at
-    ))
 
-    connection.commit()
-    connection.close()
+        print("\nDELIVERY STATUS")
+        print("1. On Time")
+        print("2. Delayed")
 
-    print("\nSupplier performance record saved successfully.")
+        delivery_choice = input(
+            "Choose delivery status: "
+        ).strip()
+
+        if delivery_choice == "1":
+
+            delivery_status = "On Time"
+
+        elif delivery_choice == "2":
+
+            delivery_status = "Delayed"
+
+        else:
+
+            print("Invalid delivery status.")
+            return
+
+        print("\nQUALITY CHECK")
+        print("1. No quality issue")
+        print("2. Quality issue reported")
+
+        quality_choice = input(
+            "Choose quality status: "
+        ).strip()
+
+        if quality_choice == "1":
+
+            quality_issue = False
+
+        elif quality_choice == "2":
+
+            quality_issue = True
+
+        else:
+
+            print("Invalid quality status.")
+            return
+
+        notes = input(
+            "\nEnter notes (optional): "
+        ).strip()
+
+        record_id = record_performance(
+            supplier_id=supplier_id,
+            delivery_status=delivery_status,
+            quality_issue=quality_issue,
+            notes=notes or None
+        )
+
+        print("\nPERFORMANCE RECORDED SUCCESSFULLY")
+        print("Record ID:", record_id)
+
+    except ValueError as error:
+
+        print("\nUnable to record performance:", error)
+
+
+def view_supplier_history():
+
+    print("\nSUPPLIER PERFORMANCE HISTORY")
+
+    suppliers = get_all_suppliers()
+
+    if not suppliers:
+
+        print("No registered suppliers found.")
+        return
+
+    for supplier in suppliers:
+
+        print(
+            "ID:", supplier["id"],
+            "| Company:", supplier["company_name"]
+        )
+
+    try:
+
+        supplier_id = int(
+            input("\nEnter supplier ID: ").strip()
+        )
+
+        records = get_supplier_performance(supplier_id)
+
+        if not records:
+
+            print("\nNo performance records found.")
+            return
+
+        for record in records:
+
+            print("\n-----------------------------")
+            print("Record ID:", record["id"])
+            print("Delivery:", record["delivery_status"])
+            print(
+                "Quality issue:",
+                "Yes" if record["quality_issue"] else "No"
+            )
+            print("Notes:", record["notes"])
+            print("Recorded at:", record["recorded_at"])
+
+    except ValueError as error:
+
+        print("\nUnable to retrieve history:", error)
 
 
 def view_reliability_report():
 
-    connection = connect_database()
+    print("\nSUPPLIER RELIABILITY REPORT")
 
-    reports = connection.execute("""
-        SELECT
-            s.id,
-            COALESCE(s.company_name, s.supplier_name) AS supplier_name,
-            COUNT(p.id) AS total_orders,
-            SUM(
-                CASE WHEN p.delivery_status = 'On Time'
-                THEN 1 ELSE 0 END
-            ) AS on_time_deliveries,
-            SUM(
-                CASE WHEN p.delivery_status = 'Delayed'
-                THEN 1 ELSE 0 END
-            ) AS delayed_deliveries,
-            SUM(
-                CASE WHEN p.quality_issue = 1
-                THEN 1 ELSE 0 END
-            ) AS quality_issues
-        FROM suppliers s
-        LEFT JOIN supplier_performance p
-            ON s.id = p.supplier_id
-        GROUP BY s.id
-        ORDER BY s.id
-    """).fetchall()
+    reports = get_reliability_report()
 
-    connection.close()
+    if not reports:
 
-    print("\nFACTORYMATE - SUPPLIER RELIABILITY REPORT")
-    print("Based on owner-recorded performance data.")
+        print("No supplier records found.")
+        return
 
-    for report in reports:
+    for item in reports:
 
-        total = report["total_orders"]
-        on_time = report["on_time_deliveries"] or 0
-        delayed = report["delayed_deliveries"] or 0
-        quality = report["quality_issues"] or 0
+        print("\n" + "-" * 40)
 
-        print("\n======================================")
-        print(f"Supplier: {report['supplier_name']}")
-        print(f"Total recorded deliveries: {total}")
+        print("Supplier:", item["supplier_name"])
+        print("Company:", item["company_name"])
+        print("Total deliveries:", item["total_deliveries"])
 
-        if total == 0:
+        if item["on_time_percentage"] is None:
+
             print("Reliability: No performance data available.")
-            continue
 
-        percentage = (on_time / total) * 100
+        else:
 
-        print(f"On-time deliveries: {on_time}")
-        print(f"Delayed deliveries: {delayed}")
-        print(f"Quality issues: {quality}")
-        print(f"On-time delivery rate: {percentage:.2f}%")
+            print(
+                "On-time delivery:",
+                str(item["on_time_percentage"]) + "%"
+            )
 
-    print("\nNOTE:")
-    print("This report uses recorded delivery outcomes.")
-    print("It is not an independently verified supplier rating.")
+        print("On-time deliveries:", item["on_time"])
+        print("Delayed deliveries:", item["delayed"])
+        print("Quality issues:", item["quality_issues"])
 
 
 def main():
 
     while True:
 
-        print("\n========== FACTORYMATE ==========")
-        print("SUPPLIER RELIABILITY TRACKER")
+        print("\n" + "=" * 45)
+        print("     FACTORYMATE SUPPLIER RELIABILITY")
+        print("=" * 45)
+
         print("1. View registered suppliers")
         print("2. Record supplier performance")
         print("3. View reliability report")
-        print("4. Exit")
+        print("4. View supplier performance history")
+        print("5. Exit")
 
         choice = input("\nChoose an option: ").strip()
 
         if choice == "1":
+
             view_suppliers()
 
         elif choice == "2":
-            record_performance()
+
+            record_supplier_performance()
 
         elif choice == "3":
+
             view_reliability_report()
 
         elif choice == "4":
-            print("\nExiting Supplier Reliability Tracker.")
+
+            view_supplier_history()
+
+        elif choice == "5":
+
+            print("\nReliability Tracker closed.")
             break
 
         else:
+
             print("\nInvalid option. Please try again.")
 
 
 if __name__ == "__main__":
+
     main()

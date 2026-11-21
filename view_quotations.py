@@ -1,48 +1,54 @@
 
-import sqlite3
+from quotation_service import get_all_quotations
 
-db = sqlite3.connect("assistant.db")
 
-cursor = db.cursor()
+# FACTORYMATE SUPPLIER QUOTATIONS
 
-cursor.execute("""
-    SELECT
-        id,
-        supplier,
-        material,
-        quantity_kg,
-        price_per_kg,
-        gst,
-        gst_rate,
-        transport,
-        original_message,
-        created
-    FROM quotations
-    ORDER BY id DESC
-""")
 
-records = cursor.fetchall()
+def view_quotations():
 
-print("\nSAVED SUPPLIER QUOTATIONS")
-print("SAMPLE / TEST DATA — NOT REAL SUPPLIER RESPONSES")
+    print("\n" + "=" * 50)
+    print("       FACTORYMATE SUPPLIER QUOTATIONS")
+    print("=" * 50)
 
-if not records:
-    print("\nNo quotations found.")
+    quotations = get_all_quotations()
 
-else:
-    for record in records:
-        print("\n-----------------------------")
-        print("Quotation ID:", record[0])
-        print("Supplier:", record[1])
-        print("Material:", record[2])
-        print("Quantity:", record[3], "kg")
-        print("Price:", record[4], "/kg")
-        print("GST:", record[5])
-        print("GST Rate:", record[6])
-        print("Transport:", record[7])
-        print("Original Message:", record[8])
-        print("Saved At:", record[9])
+    if not quotations:
 
-    print("\nTotal saved quotations:", len(records))
+        print("\nNo supplier quotations found.")
+        return
 
-db.close()
+    print("\nSAVED SUPPLIER QUOTATIONS")
+    print("NOTE: TEST DATA MAY NOT BE REAL SUPPLIER RESPONSES")
+
+    for quotation in quotations:
+
+        print("\n" + "-" * 40)
+
+        print("Quotation ID:", quotation["id"])
+        print("Supplier:", quotation["supplier"])
+        print("Material:", quotation["material"])
+        print("Quantity:", quotation["quantity_kg"], "kg")
+        print("Price: ₹" + str(quotation["price_per_kg"]) + "/kg")
+        print("GST:", quotation["gst"])
+        print("GST Rate:", quotation["gst_rate"])
+        print("Transport:", quotation["transport"])
+
+        print("Date:", quotation["created"])
+
+        if quotation["supplier_id"] is None:
+
+            print("Supplier Status: UNREGISTERED / UNVERIFIED")
+
+        else:
+
+            print("Supplier Status: REGISTERED")
+
+    print("\n" + "=" * 50)
+    print("TOTAL QUOTATIONS:", len(quotations))
+    print("=" * 50)
+
+
+if __name__ == "__main__":
+
+    view_quotations()

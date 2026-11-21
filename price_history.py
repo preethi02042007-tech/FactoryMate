@@ -1,126 +1,104 @@
 
-import sqlite3
+from quotation_service import get_all_quotations
 from collections import defaultdict
 
-DB_NAME = "assistant.db"
 
-
-def get_price_history():
-
-    connection = sqlite3.connect(DB_NAME)
-    connection.row_factory = sqlite3.Row
-    cursor = connection.cursor()
-
-    query = """
-        SELECT
-            COALESCE(s.company_name, s.supplier_name, q.supplier)
-                AS supplier_name,
-            q.material,
-            q.price_per_kg,
-            DATE(q.created) AS price_date,
-            q.id
-        FROM quotations q
-        INNER JOIN suppliers s
-            ON q.supplier_id = s.id
-        WHERE
-            q.supplier_id IS NOT NULL
-            AND q.material IS NOT NULL
-            AND q.price_per_kg IS NOT NULL
-        ORDER BY
-            supplier_name,
-            q.material,
-            q.created ASC,
-            q.id ASC
-    """
-
-    cursor.execute(query)
-    records = cursor.fetchall()
-
-    connection.close()
-
-    return records
-
-
-def remove_duplicate_entries(records):
-
-    grouped = defaultdict(list)
-
-    for record in records:
-
-        key = (
-            record["supplier_name"],
-            record["material"]
-        )
-
-        grouped[key].append(record)
-
-    cleaned_history = {}
-
-    for key, entries in grouped.items():
-
-        unique_entries = []
-        seen = set()
-
-        for entry in entries:
-
-            duplicate_key = (
-                entry["price_date"],
-                entry["price_per_kg"]
-            )
-
-            if duplicate_key not in seen:
-                unique_entries.append(entry)
-                seen.add(duplicate_key)
-
-        cleaned_history[key] = unique_entries
-
-    return cleaned_history
+# FACTORYMATE SUPPLIER PRICE HISTORY
 
 
 def show_price_history():
 
-    print("\nSUPPLIER PRICE HISTORY")
-    print("SOURCE: SQLITE DATABASE")
-    print("NOTE: SAMPLE / TEST DATA IS NOT REAL SUPPLIER DATA")
+    print("\n" + "=" * 50)
+    print("       FACTORYMATE SUPPLIER PRICE HISTORY")
+    print("=" * 50)
 
-    records = get_price_history()
+    quotations = get_all_quotations()
 
-    if not records:
-        print("\nNo registered supplier price records found.")
+    if not quotations:
+
+        print("\nNo quotation history available.")
         return
 
-    history = remove_duplicate_entries(records)
+    history = defaultdict(list)
 
-    for (supplier, material), entries in history.items():
+    for quotation in quotations:
 
-        print("\n--------------------------")
-        print(f"Supplier: {supplier}")
-        print(f"Material: {material}")
+        if quotation["supplier_id"] is None:
+            continue
 
-        for entry in entries:
+        key = (
+            quotation["supplier_id"],
+            quotation["material"]
+        )
 
-            print(
-                f"Date: {entry['price_date']} | "
-                f"Price: ₹{entry['price_per_kg']}/kg"
+        history[key].append(quotation)
+
+    if not history:
+
+        print("\nNo registered supplier price history found.")
+        return
+
+    print("\nSOURCE: SHARED QUOTATION SERVICE")
+    print("NOTE: SAMPLE / TEST DATA IS NOT REAL SUPPLIER DATA")
+
+    for key, records in history.items():
+
+        records.sort(
+            key=lambda item: item["created"]
+        )
+
+        first = records[0]
+        latest = records[-1]
+
+        print("\n" + "-" * 45)
+
+        print("Supplier:", first["supplier"])
+        print("Material:", first["material"])
+
+        print("\nPRICE RECORDS")
+
+        displayed_records = []
+        previous_record = None
+
+        for record in records:
+
+            current_record = (
+                record["created"][:10],
+                record["price_per_kg"]
             )
 
-        first_price = entries[0]["price_per_kg"]
-        latest_price = entries[-1]["price_per_kg"]
+            if current_record != previous_record:
 
-        print(f"\nFirst recorded price: ₹{first_price}/kg")
-        print(f"Latest recorded price: ₹{latest_price}/kg")
+                displayed_records.append(record)
+                previous_record = current_record
 
-        difference = latest_price - first_price
+        for record in displayed_records:
 
-        if difference > 0:
-            print(f"Overall increase: ₹{difference}/kg")
+            print(
+                "Date:", record["created"][:10],
+                "| Price: ₹" + str(record["price_per_kg"]) + "/kg"
+            )
 
-        elif difference < 0:
-            print(f"Overall decrease: ₹{abs(difference)}/kg")
+        print("\nFirst recorded price: ₹" + str(first["price_per_kg"]) + "/kg")
+        print("Latest recorded price: ₹" + str(latest["price_per_kg"]) + "/kg")
+
+        if latest["price_per_kg"] > first["price_per_kg"]:
+
+            print("Overall price increased.")
+
+        elif latest["price_per_kg"] < first["price_per_kg"]:
+
+            print("Overall price decreased.")
 
         else:
+
             print("Overall price unchanged.")
+
+    print("\n" + "=" * 50)
+    print("PRICE HISTORY COMPLETED")
+    print("=" * 50)
 
 
 if __name__ == "__main__":
+
     show_price_history()
