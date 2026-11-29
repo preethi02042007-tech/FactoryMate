@@ -6,29 +6,66 @@ from database import get_connection
 
 
 def calculate_quotation_cost(quotation):
-    """Calculate estimated total quotation cost."""
+    """Calculate quotation cost without assuming unknown costs are zero."""
 
     quantity = float(quotation["quantity_kg"] or 0)
     price = float(quotation["price_per_kg"] or 0)
-    transport = float(quotation["transport"] or 0)
 
     material_cost = quantity * price
 
+    transport_value = quotation["transport"]
     gst = (quotation["gst"] or "").strip().lower()
     gst_rate = quotation["gst_rate"]
 
-    gst_amount = 0.0
-    gst_status = "Unknown"
+    # Reject incomplete quotations from final cost calculation.
 
-    if gst == "extra" and gst_rate is not None:
+    if quotation["status"] != "COMPLETE":
+        return {
+            "material_cost": round(material_cost, 2),
+            "transport": transport_value,
+            "gst_amount": None,
+            "gst_status": "Incomplete quotation",
+            "estimated_total": None
+        }
+
+    # Extra safety checks.
+
+    if transport_value is None:
+        return {
+            "material_cost": round(material_cost, 2),
+            "transport": None,
+            "gst_amount": None,
+            "gst_status": "Transport amount missing",
+            "estimated_total": None
+        }
+
+    if gst not in ("included", "extra"):
+        return {
+            "material_cost": round(material_cost, 2),
+            "transport": float(transport_value),
+            "gst_amount": None,
+            "gst_status": "GST status unknown",
+            "estimated_total": None
+        }
+
+    if gst == "extra" and gst_rate is None:
+        return {
+            "material_cost": round(material_cost, 2),
+            "transport": float(transport_value),
+            "gst_amount": None,
+            "gst_status": "GST rate missing",
+            "estimated_total": None
+        }
+
+    transport = float(transport_value)
+
+    if gst == "extra":
         gst_amount = material_cost * float(gst_rate) / 100
         gst_status = "Calculated"
 
-    elif gst == "included":
+    else:
+        gst_amount = 0.0
         gst_status = "Included in price"
-
-    elif gst == "extra":
-        gst_status = "GST rate missing"
 
     estimated_total = material_cost + transport + gst_amount
 
@@ -42,7 +79,7 @@ def calculate_quotation_cost(quotation):
 
 
 def get_supplier_cost_comparison(material):
-    """Compare registered supplier quotations using partial material search."""
+    """Rank only complete and cost-verifiable supplier quotations."""
 
     if not material or not material.strip():
         return []
@@ -61,7 +98,17 @@ def get_supplier_cost_comparison(material):
             FROM quotations q
             JOIN suppliers s
                 ON q.supplier_id = s.id
-            WHERE LOWER(q.material) LIKE ?
+            WHERE
+                LOWER(q.material) LIKE ?
+                AND q.status = 'COMPLETE'
+                AND q.transport IS NOT NULL
+                AND (
+                    LOWER(q.gst) = 'included'
+                    OR (
+                        LOWER(q.gst) = 'extra'
+                        AND q.gst_rate IS NOT NULL
+                    )
+                )
             ORDER BY q.id DESC
             """,
             (search_term,)
@@ -73,6 +120,11 @@ def get_supplier_cost_comparison(material):
 
             quotation = dict(quotation)
             costs = calculate_quotation_cost(quotation)
+
+            # Never rank a quotation without a final total.
+
+            if costs["estimated_total"] is None:
+                continue
 
             results.append({
                 "quotation_id": quotation["id"],
@@ -100,7 +152,7 @@ if __name__ == "__main__":
     comparison = get_supplier_cost_comparison("mild steel")
 
     if not comparison:
-        print("No registered supplier quotations found.")
+        print("No complete registered supplier quotations found.")
 
     else:
         for rank, item in enumerate(comparison, start=1):

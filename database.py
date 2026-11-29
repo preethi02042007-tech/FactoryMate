@@ -1,5 +1,6 @@
 
 import sqlite3
+import json
 from pathlib import Path
 
 
@@ -14,12 +15,11 @@ def get_connection():
 
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
-
     return connection
 
 
 def initialize_database():
-    """Create the core FactoryMate database tables if missing."""
+    """Create tables and safely migrate existing quotations."""
 
     with get_connection() as connection:
 
@@ -48,7 +48,10 @@ def initialize_database():
                 original_message TEXT,
                 created TEXT DEFAULT CURRENT_TIMESTAMP,
                 supplier_id INTEGER,
-                telegram_chat_id INTEGER
+                telegram_chat_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'INCOMPLETE',
+                missing_fields TEXT,
+                transport_status TEXT
             )
         """)
 
@@ -75,6 +78,83 @@ def initialize_database():
                     DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # SAFE MIGRATION FOR EXISTING DATABASES
+
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(quotations)"
+            ).fetchall()
+        }
+
+        if "status" not in columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN status TEXT NOT NULL DEFAULT 'INCOMPLETE'
+            """)
+
+        if "missing_fields" not in columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN missing_fields TEXT
+            """)
+
+        if "transport_status" not in columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN transport_status TEXT
+            """)
+
+        # CLASSIFY EXISTING QUOTATIONS USING ACTUAL DATA
+
+        rows = connection.execute("""
+            SELECT
+                id,
+                material,
+                quantity_kg,
+                price_per_kg,
+                gst,
+                gst_rate,
+                transport
+            FROM quotations
+        """).fetchall()
+
+        for row in rows:
+
+            missing = []
+
+            if not row["material"]:
+                missing.append("material")
+
+            if row["quantity_kg"] is None or row["quantity_kg"] <= 0:
+                missing.append("quantity")
+
+            if row["price_per_kg"] is None or row["price_per_kg"] < 0:
+                missing.append("price per kg")
+
+            gst = (row["gst"] or "").strip().lower()
+
+            if gst not in ("included", "extra"):
+                missing.append("GST status")
+
+            elif gst == "extra" and row["gst_rate"] is None:
+                missing.append("GST percentage")
+
+            if row["transport"] is None:
+                missing.append("transport charges")
+
+            status = "INCOMPLETE" if missing else "COMPLETE"
+
+            connection.execute("""
+                UPDATE quotations
+                SET status = ?, missing_fields = ?
+                WHERE id = ?
+            """, (
+                status,
+                json.dumps(missing),
+                row["id"]
+            ))
 
         connection.commit()
 
