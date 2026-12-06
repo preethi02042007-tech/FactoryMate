@@ -4,7 +4,74 @@ import json
 from database import get_connection
 
 
-# FACTORYMATE QUOTATION SERVICE
+# ============================================================
+# FACTORYMATE SHARED QUOTATION SERVICE
+# Supports Telegram and WhatsApp
+# ============================================================
+
+
+def _validate_gst(gst, gst_rate=None):
+    """Validate GST status and percentage."""
+
+    gst = (gst or "Unknown").strip().title()
+
+    if gst not in ("Included", "Extra", "Unknown"):
+        raise ValueError("GST must be Included, Extra, or Unknown.")
+
+    if gst == "Extra":
+        if gst_rate is None:
+            return gst, None
+
+        gst_rate = float(gst_rate)
+
+        if gst_rate < 0:
+            raise ValueError("GST percentage cannot be negative.")
+
+    return gst, gst_rate
+
+
+def _validate_transport(transport, transport_status=None):
+    """Validate transport amount and determine its status."""
+
+    if transport is not None:
+        transport = float(transport)
+
+        if transport < 0:
+            raise ValueError("Transport cannot be negative.")
+
+        transport_status = (
+            "FREE" if transport == 0 else "KNOWN_AMOUNT"
+        )
+
+    elif transport_status == "EXTRA_AMOUNT_PENDING":
+        pass
+
+    else:
+        transport_status = "UNKNOWN"
+
+    return transport, transport_status
+
+
+def _get_missing_fields(gst, gst_rate, transport, transport_status):
+    """Calculate quotation fields that still need clarification."""
+
+    missing_fields = []
+
+    if gst not in ("Included", "Extra"):
+        missing_fields.append("GST status")
+
+    elif gst == "Extra" and gst_rate is None:
+        missing_fields.append("GST percentage")
+
+    if transport is None:
+        missing_fields.append("Transport charges")
+
+    return missing_fields
+
+
+# ============================================================
+# SAVE QUOTATION
+# ============================================================
 
 
 def save_quotation(
@@ -19,9 +86,11 @@ def save_quotation(
     supplier_id=None,
     chat_id=None,
     telegram_chat_id=None,
-    transport_status=None
+    transport_status=None,
+    source_channel="telegram",
+    sender_id=None
 ):
-    """Save complete or incomplete supplier quotations safely."""
+    """Save a complete or incomplete supplier quotation."""
 
     if not supplier or not supplier.strip():
         raise ValueError("Supplier name is required.")
@@ -38,55 +107,84 @@ def save_quotation(
     quantity_kg = float(quantity_kg)
     price_per_kg = float(price_per_kg)
 
-    gst = (gst or "Unknown").strip().title()
+    source_channel = (source_channel or "").strip().lower()
 
-    missing_fields = []
+    if source_channel not in ("telegram", "whatsapp"):
+        raise ValueError("Unsupported quotation source channel.")
 
-    if gst not in ("Included", "Extra"):
-        missing_fields.append("GST status")
+    if source_channel == "whatsapp" and not sender_id:
+        raise ValueError("WhatsApp sender ID is required.")
 
-    elif gst == "Extra" and gst_rate is None:
-        missing_fields.append("GST percentage")
+    gst, gst_rate = _validate_gst(gst, gst_rate)
 
-    if transport is not None:
-
-        transport = float(transport)
-
-        if transport < 0:
-            raise ValueError("Transport cannot be negative.")
-
-        transport_status = (
-            "FREE" if transport == 0 else "KNOWN_AMOUNT"
-        )
-
-    elif transport_status == "EXTRA_AMOUNT_PENDING":
-
-        missing_fields.append("Transport charges")
-
-    else:
-
-        transport_status = "UNKNOWN"
-        missing_fields.append("Transport charges")
-
-    status = (
-        "COMPLETE"
-        if not missing_fields
-        else "INCOMPLETE"
+    transport, transport_status = _validate_transport(
+        transport,
+        transport_status
     )
+
+    missing_fields = _get_missing_fields(
+        gst,
+        gst_rate,
+        transport,
+        transport_status
+    )
+
+    status = "COMPLETE" if not missing_fields else "INCOMPLETE"
 
     connection = get_connection()
 
     try:
 
-        if supplier_id is None and telegram_chat_id is not None:
+        # TELEGRAM SUPPLIER LOOKUP
+
+        if (
+            supplier_id is None
+            and source_channel == "telegram"
+            and telegram_chat_id is not None
+        ):
 
             registered = connection.execute(
                 """
-                SELECT id FROM suppliers
+                SELECT id
+                FROM suppliers
                 WHERE telegram_chat_id = ?
                 """,
                 (telegram_chat_id,)
             ).fetchone()
+
+            if registered:
+                supplier_id = registered["id"]
+
+        # WHATSAPP SUPPLIER LOOKUP
+        #
+        # A sender ID is not automatically a phone number.
+        # Synthetic or invalid test IDs must not cause quotation
+        # saving to fail. Only valid Indian mobile numbers are
+        # considered for supplier lookup.
+
+        if (
+            supplier_id is None
+            and source_channel == "whatsapp"
+            and sender_id
+        ):
+
+            from supplier_service import (
+                get_supplier_by_whatsapp_number,
+                normalize_phone_number
+            )
+
+            try:
+                normalize_phone_number(sender_id)
+
+            except ValueError:
+                # Not a valid Indian mobile number.
+                # Save without linking a registered supplier.
+                registered = None
+
+            else:
+                # A valid number can be matched to a supplier.
+                # Ambiguous matches are not silently assigned.
+                registered = get_supplier_by_whatsapp_number(sender_id)
 
             if registered:
                 supplier_id = registered["id"]
@@ -107,9 +205,11 @@ def save_quotation(
                 telegram_chat_id,
                 status,
                 missing_fields,
-                transport_status
+                transport_status,
+                source_channel,
+                sender_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 chat_id,
@@ -125,7 +225,9 @@ def save_quotation(
                 telegram_chat_id,
                 status,
                 json.dumps(missing_fields),
-                transport_status
+                transport_status,
+                source_channel,
+                str(sender_id) if sender_id is not None else None
             )
         )
 
@@ -137,6 +239,11 @@ def save_quotation(
         connection.close()
 
 
+# ============================================================
+# COMPLETE TELEGRAM QUOTATION
+# ============================================================
+
+
 def complete_quotation(
     quotation_id,
     telegram_chat_id,
@@ -144,51 +251,24 @@ def complete_quotation(
     gst_rate=None,
     transport=None
 ):
-    """
-    Update an existing incomplete quotation.
+    """Complete an incomplete Telegram quotation."""
 
-    Only the Telegram account linked to the quotation
-    can complete it. No new quotation is created.
-    """
+    gst, gst_rate = _validate_gst(gst, gst_rate)
 
-    gst = (gst or "").strip().title()
+    if gst == "Unknown":
+        raise ValueError("GST status must be Included or Extra.")
 
-    if gst not in ("Included", "Extra"):
+    if gst == "Extra" and gst_rate is None:
         raise ValueError(
-            "GST status must be Included or Extra."
+            "GST percentage is required when GST is Extra."
         )
-
-    if gst == "Extra":
-
-        if gst_rate is None:
-            raise ValueError(
-                "GST percentage is required when GST is Extra."
-            )
-
-        gst_rate = float(gst_rate)
-
-        if gst_rate < 0:
-            raise ValueError(
-                "GST percentage cannot be negative."
-            )
 
     if transport is None:
         raise ValueError(
             "Transport amount is required. Enter 0 if transport is free."
         )
 
-    transport = float(transport)
-
-    if transport < 0:
-        raise ValueError(
-            "Transport cannot be negative."
-        )
-
-    transport_status = (
-        "FREE" if transport == 0 else "KNOWN_AMOUNT"
-    )
-
-    missing_fields = []
+    transport, transport_status = _validate_transport(transport)
 
     connection = get_connection()
 
@@ -204,13 +284,16 @@ def complete_quotation(
         ).fetchone()
 
         if not quotation:
-            raise ValueError(
-                "Quotation was not found."
-            )
+            raise ValueError("Quotation was not found.")
 
         if quotation["telegram_chat_id"] != telegram_chat_id:
             raise PermissionError(
                 "You are not authorized to update this quotation."
+            )
+
+        if quotation["source_channel"] != "telegram":
+            raise PermissionError(
+                "This is not a Telegram quotation."
             )
 
         if quotation["status"] != "INCOMPLETE":
@@ -218,17 +301,14 @@ def complete_quotation(
                 "Only incomplete quotations can be updated."
             )
 
-        if gst == "Extra" and gst_rate is None:
-            missing_fields.append("GST percentage")
-
-        if transport is None:
-            missing_fields.append("Transport charges")
-
-        status = (
-            "COMPLETE"
-            if not missing_fields
-            else "INCOMPLETE"
+        missing_fields = _get_missing_fields(
+            gst,
+            gst_rate,
+            transport,
+            transport_status
         )
+
+        status = "COMPLETE" if not missing_fields else "INCOMPLETE"
 
         connection.execute(
             """
@@ -242,6 +322,7 @@ def complete_quotation(
                 missing_fields = ?
             WHERE id = ?
             AND telegram_chat_id = ?
+            AND source_channel = 'telegram'
             AND status = 'INCOMPLETE'
             """,
             (
@@ -267,10 +348,134 @@ def complete_quotation(
             (quotation_id,)
         ).fetchone()
 
-        return dict(updated)
+        return dict(updated) if updated else None
 
     finally:
         connection.close()
+
+
+# ============================================================
+# COMPLETE WHATSAPP QUOTATION
+# ============================================================
+
+
+def complete_whatsapp_quotation(
+    quotation_id,
+    sender_id,
+    gst,
+    gst_rate=None,
+    transport=None
+):
+    """
+    Complete an incomplete WhatsApp quotation.
+
+    Only the same WhatsApp sender who owns the quotation
+    can complete it.
+    """
+
+    if not sender_id:
+        raise ValueError("WhatsApp sender ID is required.")
+
+    gst, gst_rate = _validate_gst(gst, gst_rate)
+
+    if gst == "Unknown":
+        raise ValueError("GST status must be Included or Extra.")
+
+    if gst == "Extra" and gst_rate is None:
+        raise ValueError(
+            "GST percentage is required when GST is Extra."
+        )
+
+    if transport is None:
+        raise ValueError(
+            "Transport amount is required. Enter 0 if transport is free."
+        )
+
+    transport, transport_status = _validate_transport(transport)
+
+    connection = get_connection()
+
+    try:
+
+        quotation = connection.execute(
+            """
+            SELECT *
+            FROM quotations
+            WHERE id = ?
+            AND source_channel = 'whatsapp'
+            AND sender_id = ?
+            """,
+            (quotation_id, str(sender_id))
+        ).fetchone()
+
+        if not quotation:
+            raise ValueError(
+                "WhatsApp quotation was not found for this sender."
+            )
+
+        if quotation["status"] != "INCOMPLETE":
+            raise ValueError(
+                "Only incomplete quotations can be updated."
+            )
+
+        missing_fields = _get_missing_fields(
+            gst,
+            gst_rate,
+            transport,
+            transport_status
+        )
+
+        status = "COMPLETE" if not missing_fields else "INCOMPLETE"
+
+        connection.execute(
+            """
+            UPDATE quotations
+            SET
+                gst = ?,
+                gst_rate = ?,
+                transport = ?,
+                transport_status = ?,
+                status = ?,
+                missing_fields = ?
+            WHERE id = ?
+            AND source_channel = 'whatsapp'
+            AND sender_id = ?
+            AND status = 'INCOMPLETE'
+            """,
+            (
+                gst,
+                gst_rate,
+                transport,
+                transport_status,
+                status,
+                json.dumps(missing_fields),
+                quotation_id,
+                str(sender_id)
+            )
+        )
+
+        connection.commit()
+
+        updated = connection.execute(
+            """
+            SELECT *
+            FROM quotations
+            WHERE id = ?
+            AND source_channel = 'whatsapp'
+            AND sender_id = ?
+            """,
+            (quotation_id, str(sender_id))
+        ).fetchone()
+
+        return dict(updated) if updated else None
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# GET ALL QUOTATIONS
+# ============================================================
 
 
 def get_all_quotations():
@@ -281,7 +486,8 @@ def get_all_quotations():
 
         rows = connection.execute(
             """
-            SELECT * FROM quotations
+            SELECT *
+            FROM quotations
             ORDER BY id DESC
             """
         ).fetchall()
@@ -292,6 +498,11 @@ def get_all_quotations():
         connection.close()
 
 
+# ============================================================
+# GET QUOTATION BY ID
+# ============================================================
+
+
 def get_quotation_by_id(quotation_id):
 
     connection = get_connection()
@@ -300,7 +511,8 @@ def get_quotation_by_id(quotation_id):
 
         row = connection.execute(
             """
-            SELECT * FROM quotations
+            SELECT *
+            FROM quotations
             WHERE id = ?
             """,
             (quotation_id,)
@@ -312,6 +524,11 @@ def get_quotation_by_id(quotation_id):
         connection.close()
 
 
+# ============================================================
+# GET QUOTATIONS BY SUPPLIER
+# ============================================================
+
+
 def get_quotations_by_supplier(supplier_id):
 
     connection = get_connection()
@@ -320,7 +537,8 @@ def get_quotations_by_supplier(supplier_id):
 
         rows = connection.execute(
             """
-            SELECT * FROM quotations
+            SELECT *
+            FROM quotations
             WHERE supplier_id = ?
             ORDER BY id DESC
             """,
@@ -333,7 +551,18 @@ def get_quotations_by_supplier(supplier_id):
         connection.close()
 
 
-def search_quotations_by_material(material):
+# ============================================================
+# GET WHATSAPP QUOTATIONS BY SENDER
+# ============================================================
+
+
+def get_quotations_by_sender(sender_id, source_channel="whatsapp"):
+
+    if not sender_id:
+        raise ValueError("Sender ID is required.")
+
+    if source_channel not in ("telegram", "whatsapp"):
+        raise ValueError("Unsupported quotation source channel.")
 
     connection = get_connection()
 
@@ -341,7 +570,39 @@ def search_quotations_by_material(material):
 
         rows = connection.execute(
             """
-            SELECT * FROM quotations
+            SELECT *
+            FROM quotations
+            WHERE sender_id = ?
+            AND source_channel = ?
+            ORDER BY id DESC
+            """,
+            (str(sender_id), source_channel)
+        ).fetchall()
+
+        return [dict(row) for row in rows]
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# SEARCH QUOTATIONS BY MATERIAL
+# ============================================================
+
+
+def search_quotations_by_material(material):
+
+    if not material or not material.strip():
+        raise ValueError("Material name is required.")
+
+    connection = get_connection()
+
+    try:
+
+        rows = connection.execute(
+            """
+            SELECT *
+            FROM quotations
             WHERE LOWER(material) = LOWER(?)
             ORDER BY id DESC
             """,
@@ -352,6 +613,11 @@ def search_quotations_by_material(material):
 
     finally:
         connection.close()
+
+
+# ============================================================
+# DIRECT TEST
+# ============================================================
 
 
 if __name__ == "__main__":
@@ -368,5 +634,6 @@ if __name__ == "__main__":
             "| Supplier:", quotation["supplier"],
             "| Material:", quotation["material"],
             "| Price:", quotation["price_per_kg"],
+            "| Channel:", quotation.get("source_channel"),
             "| Status:", quotation["status"]
         )

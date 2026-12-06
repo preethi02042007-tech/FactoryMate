@@ -2,7 +2,9 @@
 import re
 
 
-# FACTORYMATE QUOTATION PARSER V5
+# ============================================================
+# FACTORYMATE QUOTATION PARSER V6
+# ============================================================
 
 
 MATERIAL_ALIASES = {
@@ -36,7 +38,9 @@ def extract_quote(supplier_name, message):
 
     text = str(message).lower()
 
+    # ========================================================
     # MATERIAL
+    # ========================================================
 
     material = None
 
@@ -54,7 +58,9 @@ def extract_quote(supplier_name, message):
         if material:
             break
 
+    # ========================================================
     # QUANTITY
+    # ========================================================
 
     quantity = None
 
@@ -71,7 +77,9 @@ def extract_quote(supplier_name, message):
             quantity = float(match.group(1))
             break
 
+    # ========================================================
     # PRICE PER KG
+    # ========================================================
 
     price = None
 
@@ -89,11 +97,19 @@ def extract_quote(supplier_name, message):
             price = float(match.group(1))
             break
 
+    # ========================================================
     # GST RATE
-    # Supports GST: Applicable 18%, GST 18%, and 18% GST.
+    # Supports:
+    # GST 18%
+    # GST: Extra 18%
+    # GST 18% Extra
+    # 18% GST
+    # GST Applicable 18%
+    # ========================================================
 
     gst_rate_match = re.search(
-        r"gst\s*[:=-]?\s*(?:is\s*)?(?:(?:applicable|extra|included|incl)\s*)?"
+        r"gst\s*[:=-]?\s*(?:is\s*)?"
+        r"(?:(?:applicable|extra|additional|included|incl)\s*)?"
         r"(\d+(?:\.\d+)?)\s*%"
         r"|(\d+(?:\.\d+)?)\s*%\s*gst",
         text
@@ -102,29 +118,43 @@ def extract_quote(supplier_name, message):
     gst_rate = None
 
     if gst_rate_match:
+
         gst_rate = float(
             gst_rate_match.group(1)
             or gst_rate_match.group(2)
         )
 
+    # ========================================================
     # GST STATUS
+    # ========================================================
 
-    if re.search(
+    included_patterns = [
         r"gst\s*[:=-]?\s*(?:is\s*)?(?:included|incl)\b",
-        text
-    ):
+        r"gst\s+\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:included|incl)\b",
+        r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:included|incl)\b"
+    ]
+
+    extra_patterns = [
+        r"gst\s*[:=-]?\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+        r"gst\s+\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+        r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:extra|additional|excluded)\b"
+    ]
+
+    if any(re.search(pattern, text) for pattern in included_patterns):
+
         gst = "Included"
 
-    elif re.search(
-        r"gst\s*[:=-]?\s*(?:is\s*)?(?:extra|additional|excluded)\b",
-        text
-    ):
+    elif any(re.search(pattern, text) for pattern in extra_patterns):
+
         gst = "Extra"
 
     else:
+
         gst = "Unknown"
 
+    # ========================================================
     # TRANSPORT
+    # ========================================================
 
     transport = None
     transport_status = "UNKNOWN"
@@ -133,6 +163,7 @@ def extract_quote(supplier_name, message):
         r"transport\s*[:=-]?\s*(?:free|included|no\s*charge|nil)\b",
         text
     ):
+
         transport = 0.0
         transport_status = "FREE"
 
@@ -160,7 +191,9 @@ def extract_quote(supplier_name, message):
 
             transport_status = "EXTRA_AMOUNT_PENDING"
 
+    # ========================================================
     # MISSING FIELDS
+    # ========================================================
 
     missing_fields = []
 
@@ -198,46 +231,67 @@ def extract_quote(supplier_name, message):
     }
 
 
+# ============================================================
+# TEST CASES
+# ============================================================
+
 if __name__ == "__main__":
 
     test_messages = [
+
         (
             "ABC Steels",
             "Material: Mild Steel Sheet, Quantity: 100 kg, Price: 65 rupees per kg, GST: Extra 18%, Transport: 1200"
         ),
+
         (
             "Sri Lakshmi Metals",
             "Material: Mild Steel Sheet, Quantity: 100 kg, Price: 62 rupees per kg, GST: Extra 18%, Transport: 900"
         ),
+
         (
             "Bharat Steel Traders",
             "Material: Stainless Steel, Quantity: 50 kg, Price: 120 rupees per kg, GST: Included, Transport: 500"
         ),
+
         (
             "Krishna Metals",
             "Material: Aluminium, Quantity: 25 kg, Price: 210 rupees per kg, GST: Extra, Transport: Free"
         ),
+
         (
             "Ravi Industrial Suppliers",
             "Material: Copper, Quantity: 10 kg, Price: 850 rupees per kg"
         ),
+
         (
             "ABC Steels",
             "Supplier: ABC Steels, Material: Mild Steel Sheet, Quantity: 100 kg, Price: 65 rupees per kg, GST: Applicable 18%, Transport: Extra (as applicable)"
+        ),
+
+        (
+            "Test Supplier",
+            "Mild steel sheet, 100 kg, Rs 65 per kg, GST 18% extra, transport Rs 900"
+        ),
+
+        (
+            "Test Supplier",
+            "Mild steel sheet, 100 kg, Rs 65 per kg, GST extra 18%, transport free"
         )
     ]
 
-    print("=" * 55)
-    print("FACTORYMATE QUOTATION PARSER V5")
-    print("=" * 55)
+    print("=" * 60)
+    print("FACTORYMATE QUOTATION PARSER V6")
+    print("=" * 60)
 
     for supplier, message in test_messages:
 
         quote = extract_quote(supplier, message)
 
         print("\nSUPPLIER:", supplier)
+        print("MESSAGE:", message)
 
         for key, value in quote.items():
             print(f"{key}: {value}")
 
-        print("-" * 55)
+        print("-" * 60)

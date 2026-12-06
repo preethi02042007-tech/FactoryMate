@@ -31,3 +31,12 @@ supplier_price_history.json
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local Whisper models (large files)
+models/
+
+# Historical source backups and recovery copies
+*_backup.py
+*_before_*.py
+*_recovery_copy.py
+* - Copy.py

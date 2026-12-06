@@ -2,7 +2,7 @@
 from database import get_connection
 
 
-# FACTORYMATE MESSAGE SERVICE
+# FACTORYMATE SHARED MESSAGE SERVICE
 
 
 def save_message(
@@ -10,9 +10,12 @@ def save_message(
     direction,
     kind,
     text=None,
-    file_path=None
+    file_path=None,
+    channel="telegram",
+    sender_id=None,
+    provider_message_id=None
 ):
-    """Save an incoming or outgoing message."""
+    """Save a Telegram or WhatsApp message."""
 
     allowed_directions = (
         "in",
@@ -21,33 +24,52 @@ def save_message(
         "outgoing"
     )
 
+    allowed_channels = (
+        "telegram",
+        "whatsapp"
+    )
+
     if direction not in allowed_directions:
         raise ValueError("Invalid message direction.")
+
+    if channel not in allowed_channels:
+        raise ValueError("Invalid message channel.")
 
     connection = get_connection()
 
     try:
         cursor = connection.execute(
             """
-            INSERT INTO messages (
+            INSERT OR IGNORE INTO messages (
                 chat_id,
                 direction,
                 kind,
                 text,
-                file_path
+                file_path,
+                channel,
+                sender_id,
+                provider_message_id
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 chat_id,
                 direction,
                 kind,
                 text,
-                file_path
+                file_path,
+                channel,
+                str(sender_id) if sender_id is not None else None,
+                provider_message_id
             )
         )
 
         connection.commit()
+
+        # Duplicate provider message:
+        # Do not process or save it again.
+        if cursor.rowcount == 0:
+            return None
 
         return cursor.lastrowid
 
@@ -68,6 +90,27 @@ def get_messages_by_chat(chat_id):
             ORDER BY id
             """,
             (chat_id,)
+        ).fetchall()
+
+        return [dict(row) for row in rows]
+
+    finally:
+        connection.close()
+
+
+def get_messages_by_sender(sender_id, channel="whatsapp"):
+    """Retrieve messages for a platform sender."""
+
+    connection = get_connection()
+
+    try:
+        rows = connection.execute(
+            """
+            SELECT * FROM messages
+            WHERE sender_id = ? AND channel = ?
+            ORDER BY id
+            """,
+            (str(sender_id), channel)
         ).fetchall()
 
         return [dict(row) for row in rows]
@@ -108,6 +151,7 @@ if __name__ == "__main__":
 
         print(
             "ID:", message["id"],
+            "| Channel:", message["channel"],
             "| Direction:", message["direction"],
             "| Type:", message["kind"],
             "| Text:", message["text"]
