@@ -1,248 +1,366 @@
 # FactoryMate
 
-### Your Smart Manufacturing Partner
+### AI-Powered Procurement and Cost Intelligence Assistant for Small Businesses
 
-**An Agentic AI-powered Procurement and Cost Intelligence Assistant for Small Manufacturers.**
-
-FactoryMate is an early-stage procurement and cost intelligence platform designed to help small manufacturing businesses manage supplier quotations, compare purchasing costs, track material prices and make better purchasing decisions.
+**GAVS Hackathon – Tech4Bharat 2026**
+**Team:** preethi7443
+**Problem Statement:** 4.1 – Small factories overpay for raw materials and quote orders at a loss.
 
 ---
 
-## 1. Problem Statement
+## 1. The Problem
 
-Small manufacturing businesses often depend on manual communication with suppliers to collect quotations and compare prices.
+Small manufacturing businesses frequently contact multiple suppliers to purchase raw materials.
 
-Managing multiple quotations, calculating material costs, GST and transportation expenses, tracking historical prices and preparing customer quotations manually can be time-consuming and error-prone.
+Their quotations arrive through different channels:
 
-Many small manufacturers also lack access to organized procurement tools and structured supplier information.
+- WhatsApp or Telegram messages
+- Voice notes
+- Photographs of handwritten or printed quotations
+- Phone calls
 
-FactoryMate aims to simplify these activities through a centralized, intelligent procurement and cost intelligence assistant.
+These quotations often contain incomplete information. GST, transportation, cutting charges and other additional costs may be missing.
 
-## 2. Proposed Solution
+Business owners must manually follow up with suppliers, compare prices and calculate the actual purchasing cost.
 
-FactoryMate aims to provide a messaging-first procurement assistant that helps manufacturers:
+This can lead to:
 
-- Collect supplier quotations through messaging platforms.
-- Extract important quotation details.
-- Maintain supplier and quotation records.
-- Compare estimated purchasing costs.
-- Track historical material prices.
-- Identify missing quotation information.
-- Prepare supplier follow-up drafts.
-- Calculate production costs and expected profit.
+- Overpaying for raw materials
+- Missing additional charges
+- Choosing suppliers based on incomplete prices
+- Quoting customer orders at a loss
+- Losing time on repetitive supplier communication
 
-The long-term vision is to make FactoryMate accessible through WhatsApp Business, with support for regional languages such as Kannada, Kanglish and Hindi.
+## 2. Our Solution – FactoryMate
 
-## 3. Current Prototype Features
+FactoryMate is an AI-powered procurement assistant designed to simplify supplier quotation collection and cost comparison.
 
-The current Python prototype includes the following features:
+It helps business owners collect quotations, identify missing information, calculate the actual landed cost and compare suppliers.
+
+### How FactoryMate works
+
+1. The business owner collects supplier quotations through a chat interface.
+2. FactoryMate processes quotation information.
+3. The system identifies missing details such as GST and transportation charges.
+4. It helps request clarification from suppliers.
+5. The backend calculates the actual landed cost.
+6. Complete quotations are compared and ranked.
+7. The business owner reviews the results and approves the purchase.
+
+**Important:** FactoryMate assists decision-making. It does not independently place orders or make payments.
+
+## 3. Key Features
 
 ### Supplier Management
 
-- Register and maintain supplier details.
-- View and search registered suppliers.
-- Link supplier Telegram accounts.
+- Maintain a supplier directory.
+- Store supplier contact information.
+- Track supplier quotation history.
 
 ### Quotation Management
 
-- Receive supplier messages through a Telegram bot.
-- Store incoming messages.
-- Extract basic quotation information using Python-based parsing.
-- Save quotations in an SQLite database.
-- Identify registered and unregistered suppliers.
+- Collect and store supplier quotations.
+- Extract relevant quotation details.
+- Identify incomplete quotations.
+- Track missing information.
 
-### Supplier Cost Comparison
+### Intelligent Incomplete Quotation Handling
 
-- Calculate material cost.
-- Include transportation charges.
-- Calculate GST on material cost when applicable and sufficient information is available.
-- Compare registered supplier quotations.
-- Rank quotations by estimated total cost.
+A quotation should not be treated as complete when important cost information is missing.
 
-### Supplier Price History
+For example:
 
-- Retrieve historical quotation records.
-- Track changes in material prices.
-- Display first and latest recorded prices.
+A supplier provides:
 
-### Supplier Follow-up Assistant
+- Material: Mild Steel Sheet
+- Quantity: 100 kg
+- Rate: ₹62/kg
+- GST: 18%
+- Transportation: Extra, amount not specified
 
-- Identify missing quotation information.
-- Generate follow-up message drafts.
-- Flag unregistered suppliers.
-- Keep follow-up messages under human control.
+FactoryMate identifies the missing transportation amount and marks the quotation as incomplete.
 
-**Note:** Follow-up messages are generated as drafts. Automatic supplier messaging is not implemented.
+Incomplete quotations are excluded from final supplier cost rankings until the required information is available.
+
+### Landed Cost Calculation
+
+FactoryMate calculates procurement cost using:
+
+- Material quantity
+- Unit price
+- GST
+- Transportation charges
+- Other applicable charges when available
+
+The goal is to compare the actual cost rather than just the quoted unit price.
+
+### Supplier Comparison
+
+- Compare complete quotations.
+- Rank suppliers based on calculated cost.
+- Avoid misleading comparisons involving incomplete quotations.
+
+### Price History
+
+- Maintain historical quotation information.
+- Help business owners observe price changes.
+- Support better purchasing decisions.
+
+### Supplier Reliability
+
+- Maintain supplier performance information.
+- Support comparison beyond price alone.
 
 ### Customer Order Costing
 
-- Calculate raw material expenses.
-- Include labour, transportation and other expenses.
-- Calculate total production cost.
-- Estimate expected profit and profit margin.
+- Estimate material procurement costs for customer orders.
+- Help businesses identify potentially loss-making quotations.
 
-### Supplier Delivery and Payment Terms
+## 4. AI and Quotation Processing
 
-- Scan quotation messages for delivery and payment terms.
-- Identify missing information.
-- Flag quotations requiring clarification.
+FactoryMate uses AI-assisted processing to make supplier quotation collection easier.
 
-### Supplier Reliability Tracking
+### Gemini Integration
 
-- Record delivery performance and quality issues.
-- Generate basic supplier reliability reports.
-- Display performance history when records are available.
+Google Gemini integration has been developed for quotation-processing workflows.
 
-### FactoryMate Command Center
+The project includes:
 
-A central Python command-line interface provides access to the individual project modules.
+- Audio quotation processing experiments.
+- Image-based quotation processing experiments.
+- Integration support for extracting quotation information.
 
-## 4. How FactoryMate Works
+The extracted information is passed to the application backend for validation and cost calculations.
 
-The current prototype follows this workflow:
+**Design principle:** AI assists with understanding unstructured information. Application code performs financial calculations.
 
-1. A supplier sends a quotation through the Telegram testing interface.
-2. FactoryMate stores the incoming message.
-3. The quotation parser extracts available details such as material, quantity, price, GST and transportation.
-4. The system identifies the supplier using registered supplier information when possible.
-5. The quotation service stores the quotation in the shared SQLite database.
-6. The cost service calculates and compares estimated quotation costs.
-7. The manufacturer can review quotation details and make purchasing decisions.
+AI-generated extraction must be validated before being used for purchasing decisions.
 
-The current extraction process uses basic Python parsing rules. Advanced AI-based extraction is part of the future roadmap.
+## 5. System Architecture
 
-## 5. Phase 2 — Shared Backend Integration
+FactoryMate uses a shared backend architecture.
 
-Phase 2 focused on integrating the individual project modules through reusable backend services.
-
-Instead of maintaining separate database operations in different modules, FactoryMate now uses shared services.
-
-### Shared Backend Services
-
-| Service                  | Responsibility                            |
-| ------------------------ | ----------------------------------------- |
-| `database.py`            | Database connection and initialization    |
-| `supplier_service.py`    | Supplier registration and retrieval       |
-| `quotation_service.py`   | Saving and retrieving quotations          |
-| `message_service.py`     | Storing and retrieving messages           |
-| `cost_service.py`        | Quotation cost calculation and comparison |
-| `performance_service.py` | Supplier performance tracking             |
-
-### Integration Improvements
-
-- Centralized SQLite database access.
-- Reusable supplier and quotation functions.
-- Shared message storage.
-- Common cost calculation logic.
-- Integrated supplier performance records.
-- Refactored existing modules to use shared services.
-- Backend integration testing through `test_backend.py`.
-
-The backend integration test verifies the database and the shared supplier, quotation, cost, message and performance services.
-
-## 6. Technology Stack
-
-| Technology                 | Purpose                             |
-| -------------------------- | ----------------------------------- |
-| Python                     | Core application and business logic |
-| Telegram Bot API           | Temporary messaging prototype       |
-| SQLite                     | Local database                      |
-| Python regular expressions | Basic quotation extraction          |
-| Python modules             | Shared backend services             |
-| Visual Studio Code         | Development environment             |
-| Git                        | Version control                     |
-| GitHub                     | Source code repository              |
-
-## 7. Project Structure
+Telegram and WhatsApp adapters are designed to communicate with the same application services and database.
 
 ```text
-FactoryMate/
-│
-├── bot.py
-├── factorymate.py
-│
-├── database.py
-├── supplier_service.py
-├── quotation_service.py
-├── message_service.py
-├── cost_service.py
-├── performance_service.py
-│
-├── quote_parser.py
-├── supplier_directory.py
-├── view_quotations.py
-├── supplier_comparison.py
-├── price_history.py
-├── followup.py
-├── order_costing.py
-├── supplier_terms.py
-├── supplier_reliability.py
-│
-├── cost_comparison.py
-├── performance_service.py
-├── test_backend.py
-│
-├── README.md
-└── .gitignore
+                 SUPPLIER
+                    |
+          Messages / Quotations
+                    |
+          +---------+---------+
+          |                   |
+      Telegram             WhatsApp
+       Adapter              Adapter
+          |                   |
+          +---------+---------+
+                    |
+              Shared Backend
+                    |
+       +------------+-------------+
+       |            |             |
+   Supplier     Quotation     Message
+   Service       Service      Service
+       |            |             |
+       +------------+-------------+
+                    |
+              Cost Service
+                    |
+        Supplier Comparison
+                    |
+             SQLite Database
+                    |
+          Business Owner Review
+                    |
+             Purchase Approval
 ```
 
-The local SQLite database, virtual environment, private configuration and test records are excluded from the public repository through `.gitignore`.
+### Technology Stack
 
-## 8. Running the Project
+| Component               | Technology                 |
+| ----------------------- | -------------------------- |
+| Programming language    | Python                     |
+| Messaging interface     | Telegram Bot API           |
+| WhatsApp integration    | WhatsApp Cloud API adapter |
+| AI processing           | Google Gemini              |
+| Backend API             | FastAPI                    |
+| Database                | SQLite                     |
+| Development environment | VS Code                    |
 
-### Prerequisites
+## 6. WhatsApp Integration Status
 
-- Python installed on your computer.
-- Git installed.
-- A Telegram bot token for testing the messaging interface.
+A WhatsApp adapter has been developed using the WhatsApp Cloud API.
 
-### Step 1: Clone the repository
+The integration includes:
 
-```bash
-git clone https://github.com/preethi02042007-tech/FactoryMate.git
-cd FactoryMate
+- Incoming webhook handling.
+- Message processing through shared backend services.
+- WhatsApp conversation tracking.
+- Processed-event tracking.
+- Retry handling for failed application-level message processing and replies.
+- Outbound message integration.
+
+### Current Limitation
+
+The Meta test messaging account associated with our development setup is restricted.
+
+Outgoing API requests have been accepted by Meta, but delivery-status webhooks report error **131031 – Business Account locked**.
+
+Therefore:
+
+- WhatsApp integration remains part of the project architecture.
+- Live WhatsApp delivery is currently blocked by the Meta account restriction.
+- WhatsApp mock mode is used for development and demonstration.
+- Telegram is the primary live demonstration channel.
+
+We are not presenting the restricted WhatsApp account as a working live messaging service.
+
+## 7. Telegram Demonstration
+
+Telegram is currently our primary live demonstration channel.
+
+The Telegram bot supports supplier quotation collection and processing through the shared backend.
+
+The demonstration focuses on:
+
+1. Receiving supplier quotation information.
+2. Processing quotation details.
+3. Identifying missing information.
+4. Calculating procurement costs.
+5. Comparing eligible supplier quotations.
+
+## 8. Reliability and Data Handling
+
+FactoryMate is designed with safeguards for procurement workflows.
+
+- Incomplete quotations are not included in final cost rankings.
+- Financial calculations are performed by application code.
+- Supplier purchase decisions remain under human control.
+- Supplier-specific rates should remain private.
+- Credentials are stored in environment variables.
+- Database files and environment files are excluded from Git tracking.
+- Retry handling is implemented for application-level WhatsApp message processing.
+
+Application-level retry handling does not guarantee exactly-once delivery by an external messaging provider.
+
+## 9. Testing
+
+The project includes backend and feature-specific testing scripts.
+
+| Test file                   | Purpose                                           |
+| --------------------------- | ------------------------------------------------- |
+| `test_backend.py`           | Backend integration testing                       |
+| `test_incomplete_quotes.py` | Incomplete quotation and cost calculation testing |
+| `test_whatsapp_retry.py`    | WhatsApp retry and event-processing testing       |
+| `test_gemini_audio.py`      | Gemini audio processing experiment                |
+| `test_gemini_photo.py`      | Gemini image processing experiment                |
+
+Previously completed tests include:
+
+- Backend integration checks.
+- Incomplete quotation handling.
+- Exclusion of incomplete quotations from final ranking.
+- Landed cost calculation.
+- WhatsApp application-level retry handling.
+
+Audio and photo processing scripts are included for testing their respective workflows.
+
+Test results should be rerun against the latest code before claiming a complete passing test suite.
+
+## 10. Sample Calculation
+
+**Illustrative example – SAMPLE / TEST DATA**
+
+Suppose a supplier quotes:
+
+| Particular        | Amount |
+| ----------------- | -----: |
+| Material quantity | 100 kg |
+| Rate per kg       |    ₹62 |
+| Material cost     | ₹6,200 |
+| Transportation    |   ₹900 |
+| Subtotal          | ₹7,100 |
+| GST at 18%        | ₹1,278 |
+| Final landed cost | ₹8,378 |
+
+Formula:
+
+```text
+Material Cost = Quantity × Unit Rate
+
+Subtotal = Material Cost + Transportation
+
+Final Cost = Subtotal + GST
 ```
 
-### Step 2: Create a virtual environment
+The example assumes GST applies to the material and transportation subtotal. Actual tax treatment must be validated for the transaction.
 
-```bash
-python -m venv venv
-```
+These figures are illustrative and are not measured customer savings.
 
-### Step 3: Activate the virtual environment
+## 11. Privacy and Human Approval
 
-**Windows PowerShell:**
+FactoryMate follows three important principles:
 
-```powershell
-.\venv\Scripts\Activate.ps1
-```
+**AI reads and assists.**
+It helps process supplier messages and quotations.
 
-### Step 4: Install the Telegram dependency
+**Code calculates.**
+Cost calculations and supplier comparisons are performed by application logic.
 
-```bash
-python -m pip install python-telegram-bot==22.8
-```
+**Humans decide.**
+The business owner reviews and approves purchases.
 
-### Step 5: Configure the Telegram bot token
+FactoryMate does not independently award supplier contracts, place purchases or make payments.
 
-Set the token as a private environment variable in PowerShell:
+## 12. Current Development Status
 
-```powershell
-$env:TELEGRAM_TOKEN="YOUR_TELEGRAM_BOT_TOKEN"
-```
+| Module                        | Status                              |
+| ----------------------------- | ----------------------------------- |
+| Supplier directory            | Implemented                         |
+| Quotation management          | Implemented                         |
+| Cost calculation              | Implemented                         |
+| Supplier comparison           | Implemented                         |
+| Price history                 | Implemented                         |
+| Supplier reliability          | Implemented                         |
+| Incomplete quotation handling | Implemented                         |
+| Telegram bot                  | Implemented                         |
+| Gemini audio processing       | Integrated / experimental testing   |
+| Gemini image processing       | Integrated / experimental testing   |
+| WhatsApp adapter              | Implemented                         |
+| WhatsApp live delivery        | Blocked by Meta account restriction |
+| WhatsApp mock mode            | Available                           |
 
-Replace the placeholder with your own token. Never publish your actual token in GitHub or share it publicly.
+## 13. Future Roadmap
 
-### Step 6: Run FactoryMate
+- Improve quotation extraction accuracy.
+- Expand multilingual support for Kannada, Kanglish, Hindi and English.
+- Improve supplier follow-up workflows.
+- Add more detailed procurement analytics.
+- Improve the business-owner dashboard.
+- Validate cost-saving potential through real small-business interviews.
+- Explore legitimate WhatsApp deployment when account eligibility and verification requirements are met.
+- Extend the shared procurement engine to additional small-business sectors.
 
-```bash
-python factorymate.py
-```
+## 14. Expected Impact
 
-### Step 7: Run backend integration tests
+FactoryMate aims to help small businesses:
 
-```bash
-python test_backend.py
-```
+- Reduce manual quotation comparison.
+- Identify hidden procurement costs.
+- Make more informed supplier selections.
+- Improve material cost estimation.
+- Reduce the risk of quoting customer orders at a loss.
 
-A successful backend test displays the working status of the database and shared
+**Note:** Savings and business-impact figures have not yet been validated through real customer deployments. They will be measured through user interviews and pilot testing.
+
+## 15. Repository
+
+GitHub:
+
+https://github.com/preethi02042007-tech/FactoryMate
+
+---
+
+**Project:** FactoryMate
+**Team:** preethi7443
+**Hackathon:** GAVS Hackathon – Tech4Bharat 2026
+**Problem Statement:** 4.1 – Small factories overpay for raw materials and quote orders at a loss.
