@@ -1,7 +1,6 @@
 
 from database import get_connection
 
-
 # FACTORYMATE COST CALCULATION SERVICE
 
 
@@ -18,7 +17,6 @@ def calculate_quotation_cost(quotation):
     gst_rate = quotation["gst_rate"]
 
     # Reject incomplete quotations from final cost calculation.
-
     if quotation["status"] != "COMPLETE":
         return {
             "material_cost": round(material_cost, 2),
@@ -29,7 +27,6 @@ def calculate_quotation_cost(quotation):
         }
 
     # Extra safety checks.
-
     if transport_value is None:
         return {
             "material_cost": round(material_cost, 2),
@@ -62,7 +59,6 @@ def calculate_quotation_cost(quotation):
     if gst == "extra":
         gst_amount = material_cost * float(gst_rate) / 100
         gst_status = "Calculated"
-
     else:
         gst_amount = 0.0
         gst_status = "Included in price"
@@ -79,7 +75,7 @@ def calculate_quotation_cost(quotation):
 
 
 def get_supplier_cost_comparison(material):
-    """Rank only complete and cost-verifiable supplier quotations."""
+    """Rank only complete and cost-verifiable registered supplier quotations."""
 
     if not material or not material.strip():
         return []
@@ -117,22 +113,57 @@ def get_supplier_cost_comparison(material):
         results = []
 
         for quotation in quotations:
-
             quotation = dict(quotation)
             costs = calculate_quotation_cost(quotation)
 
             # Never rank a quotation without a final total.
-
             if costs["estimated_total"] is None:
+                continue
+
+            # Identify explicitly labelled sample/test records.
+            original_message = str(
+                quotation.get("original_message") or ""
+            )
+            supplier_name = str(
+                quotation.get("supplier_name") or ""
+            )
+            company_name = str(
+                quotation.get("company_name") or ""
+            )
+
+            sample_marker_found = (
+                "SAMPLE/TEST DATA".casefold()
+                in original_message.casefold()
+            )
+
+            sample_label_found = (
+                supplier_name.strip().casefold().startswith("sample")
+                or company_name.strip().casefold().startswith("sample")
+            )
+
+            is_sample_data = (
+                sample_marker_found or sample_label_found
+            )
+
+            # Exclude sample/test records from real supplier rankings.
+            if is_sample_data:
                 continue
 
             results.append({
                 "quotation_id": quotation["id"],
                 "supplier": quotation["supplier_name"],
                 "company": quotation["company_name"],
+                "supplier_verification_status": "REGISTERED",
+                "is_sample_data": is_sample_data,
+                "data_classification": (
+                    "SAMPLE/TEST DATA"
+                    if is_sample_data
+                    else "REGISTERED SUPPLIER QUOTATION"
+                ),
                 "material": quotation["material"],
                 "quantity_kg": quotation["quantity_kg"],
                 "price_per_kg": quotation["price_per_kg"],
+                "gst_rate": quotation["gst_rate"],
                 **costs
             })
 
@@ -146,22 +177,22 @@ def get_supplier_cost_comparison(material):
 
 
 if __name__ == "__main__":
-
     print("FACTORYMATE COST SERVICE")
-
     comparison = get_supplier_cost_comparison("mild steel")
 
     if not comparison:
         print("No complete registered supplier quotations found.")
-
     else:
         for rank, item in enumerate(comparison, start=1):
-
             print("\nRANK:", rank)
             print("Supplier:", item["supplier"])
             print("Quotation ID:", item["quotation_id"])
+            print("Supplier verification:", item["supplier_verification_status"])
+            print("Sample data:", item["is_sample_data"])
+            print("Data classification:", item["data_classification"])
             print("Material cost:", item["material_cost"])
             print("Transport:", item["transport"])
-            print("GST:", item["gst_amount"])
+            print("GST rate:", item["gst_rate"])
+            print("GST amount:", item["gst_amount"])
             print("GST status:", item["gst_status"])
             print("Estimated total:", item["estimated_total"])
