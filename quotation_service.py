@@ -88,9 +88,15 @@ def save_quotation(
     telegram_chat_id=None,
     transport_status=None,
     source_channel="telegram",
-    sender_id=None
+    sender_id=None,
+    source_message_id=None
 ):
-    """Save a complete or incomplete supplier quotation."""
+    """
+    Save a complete or incomplete supplier quotation.
+
+    WhatsApp source_message_id prevents the same incoming
+    Meta message from creating duplicate quotations.
+    """
 
     if not supplier or not supplier.strip():
         raise ValueError("Supplier name is required.")
@@ -114,6 +120,12 @@ def save_quotation(
 
     if source_channel == "whatsapp" and not sender_id:
         raise ValueError("WhatsApp sender ID is required.")
+
+    if source_message_id is not None:
+        source_message_id = str(source_message_id).strip()
+
+        if not source_message_id:
+            source_message_id = None
 
     gst, gst_rate = _validate_gst(gst, gst_rate)
 
@@ -177,17 +189,18 @@ def save_quotation(
                 normalize_phone_number(sender_id)
 
             except ValueError:
-                # Not a valid Indian mobile number.
-                # Save without linking a registered supplier.
                 registered = None
 
             else:
-                # A valid number can be matched to a supplier.
-                # Ambiguous matches are not silently assigned.
                 registered = get_supplier_by_whatsapp_number(sender_id)
 
             if registered:
                 supplier_id = registered["id"]
+
+        # INSERT QUOTATION
+        #
+        # The partial unique index on
+        # (source_channel, source_message_id) prevents duplicates.
 
         cursor = connection.execute(
             """
@@ -207,9 +220,14 @@ def save_quotation(
                 missing_fields,
                 transport_status,
                 source_channel,
-                sender_id
+                sender_id,
+                source_message_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+
+            ON CONFLICT(source_channel, source_message_id)
+            WHERE source_message_id IS NOT NULL
+            DO NOTHING
             """,
             (
                 chat_id,
@@ -227,13 +245,105 @@ def save_quotation(
                 json.dumps(missing_fields),
                 transport_status,
                 source_channel,
-                str(sender_id) if sender_id is not None else None
+                str(sender_id) if sender_id is not None else None,
+                source_message_id
             )
         )
 
+        # RETRIEVE THE ORIGINAL OR NEW QUOTATION
+
+        if source_message_id is not None:
+
+            existing = connection.execute(
+                """
+                SELECT id, sender_id
+                FROM quotations
+                WHERE source_channel = ?
+                AND source_message_id = ?
+                """,
+                (
+                    source_channel,
+                    source_message_id
+                )
+            ).fetchone()
+
+            if existing is None:
+                raise RuntimeError(
+                    "Quotation could not be retrieved after saving."
+                )
+
+            # Never allow another WhatsApp sender to reuse
+            # an existing message ID and access its quotation.
+
+            if (
+                source_channel == "whatsapp"
+                and str(existing["sender_id"]) != str(sender_id)
+            ):
+                raise PermissionError(
+                    "This message ID belongs to another WhatsApp sender."
+                )
+
+            quotation_id = existing["id"]
+
+        else:
+            quotation_id = cursor.lastrowid
+
         connection.commit()
 
-        return cursor.lastrowid
+        return quotation_id
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# LOOK UP QUOTATION BY SOURCE MESSAGE ID
+# ============================================================
+
+
+def get_quotation_by_source_message_id(
+    source_message_id,
+    source_channel="whatsapp"
+):
+    """
+    Retrieve a quotation created from a particular incoming message.
+
+    Used by webhook retry handling to recognize a quotation
+    that was already saved.
+    """
+
+    if source_message_id is None:
+        return None
+
+    source_message_id = str(source_message_id).strip()
+
+    if not source_message_id:
+        return None
+
+    source_channel = (source_channel or "").strip().lower()
+
+    if source_channel not in ("telegram", "whatsapp"):
+        raise ValueError("Unsupported quotation source channel.")
+
+    connection = get_connection()
+
+    try:
+
+        row = connection.execute(
+            """
+            SELECT *
+            FROM quotations
+            WHERE source_channel = ?
+            AND source_message_id = ?
+            LIMIT 1
+            """,
+            (
+                source_channel,
+                source_message_id
+            )
+        ).fetchone()
+
+        return dict(row) if row else None
 
     finally:
         connection.close()
@@ -371,6 +481,9 @@ def complete_whatsapp_quotation(
 
     Only the same WhatsApp sender who owns the quotation
     can complete it.
+
+    Repeating the same completion request is safe.
+    Different details cannot overwrite a completed quotation.
     """
 
     if not sender_id:
@@ -411,6 +524,25 @@ def complete_whatsapp_quotation(
         if not quotation:
             raise ValueError(
                 "WhatsApp quotation was not found for this sender."
+            )
+
+        # IDEMPOTENT COMPLETION RETRY
+
+        if quotation["status"] == "COMPLETE":
+
+            same_details = (
+                quotation["gst"] == gst
+                and quotation["gst_rate"] == gst_rate
+                and quotation["transport"] == transport
+                and quotation["transport_status"] == transport_status
+            )
+
+            if same_details:
+                return dict(quotation)
+
+            raise ValueError(
+                "This quotation is already complete. "
+                "Its completed details cannot be changed."
             )
 
         if quotation["status"] != "INCOMPLETE":

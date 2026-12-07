@@ -16,9 +16,17 @@ from database import (
     get_whatsapp_conversation,
     save_whatsapp_conversation,
     reset_whatsapp_conversation,
+    get_whatsapp_processed_event,
+    save_whatsapp_processed_event,
 )
 
-from message_service import save_message
+from message_service import (
+    save_message,
+    get_message_by_provider_id,
+    claim_message_for_processing,
+    mark_message_processed,
+    mark_message_failed,
+)
 
 from supplier_service import (
     get_supplier_by_whatsapp_number,
@@ -28,6 +36,7 @@ from supplier_service import (
 from quotation_service import (
     save_quotation,
     complete_whatsapp_quotation,
+    get_quotation_by_source_message_id,
 )
 
 from quote_parser import extract_quote
@@ -50,7 +59,6 @@ WA_VERIFY_TOKEN = os.getenv("WA_VERIFY_TOKEN")
 
 GRAPH_VERSION = os.getenv("GRAPH_VERSION", "vXX.X")
 
-# Mock is the default. Real sending requires explicit live mode.
 WA_SEND_MODE = os.getenv("WA_SEND_MODE", "mock").lower()
 
 if not WA_VERIFY_TOKEN:
@@ -78,7 +86,7 @@ if WA_SEND_MODE == "live":
 
 app = FastAPI(
     title="FactoryMate WhatsApp API",
-    version="2.0.0"
+    version="2.1.0"
 )
 
 
@@ -213,8 +221,9 @@ async def send_whatsapp_text(recipient, message):
         if response.is_error:
 
             logger.error(
-                "WhatsApp API error. HTTP=%s",
-                response.status_code
+                "WhatsApp API error. HTTP=%s Response=%s",
+                response.status_code,
+                response.text
             )
 
             raise RuntimeError(
@@ -357,18 +366,11 @@ def get_missing_fields(quote):
 # ============================================================
 
 def get_whatsapp_supplier(sender_id):
-    """
-    Identify a registered supplier using a valid Indian mobile number.
-
-    Synthetic sender IDs and invalid numbers are not treated as
-    supplier identities.
-    """
 
     try:
         normalize_phone_number(sender_id)
 
     except ValueError:
-        # Synthetic IDs and invalid numbers skip supplier lookup.
         return None
 
     try:
@@ -376,9 +378,6 @@ def get_whatsapp_supplier(sender_id):
         return get_supplier_by_whatsapp_number(sender_id)
 
     except ValueError:
-
-        # A valid phone number may still match multiple suppliers.
-        # Never assign an ambiguous supplier automatically.
 
         logger.warning(
             "Supplier lookup failed or matched multiple suppliers."
@@ -418,6 +417,155 @@ def get_conversation_data(sender_id):
     )
 
 
+def get_completion_details_from_quotation(quotation):
+
+    return {
+        "gst": (
+            quotation.get("gst")
+            if quotation.get("gst") != "Unknown"
+            else None
+        ),
+        "gst_rate": quotation.get("gst_rate"),
+        "transport": quotation.get("transport")
+    }
+
+
+# ============================================================
+# BUILD QUOTATION REPLY
+# ============================================================
+
+def build_quotation_reply(
+    quotation,
+    supplier,
+    recovered=False
+):
+
+    supplier_name = get_supplier_name(supplier)
+
+    if supplier:
+
+        identity_message = (
+            "Registered supplier: " + supplier_name
+        )
+
+    else:
+
+        identity_message = (
+            "Supplier account is not registered yet.\n"
+            "Your quotation is saved as unverified."
+        )
+
+    prefix = (
+        "RECOVERED EXISTING QUOTATION\n\n"
+        if recovered
+        else ""
+    )
+
+    if quotation["status"] == "INCOMPLETE":
+
+        missing_fields = quotation.get("missing_fields") or []
+
+        if isinstance(missing_fields, str):
+
+            try:
+                missing_fields = json.loads(missing_fields)
+            except json.JSONDecodeError:
+                missing_fields = []
+
+        if not missing_fields:
+            missing_fields = ["Required quotation details"]
+
+        save_whatsapp_conversation(
+            quotation["sender_id"],
+            "COMPLETING_QUOTE",
+            {
+                "quotation_id": quotation["id"],
+                "completion_details": (
+                    get_completion_details_from_quotation(
+                        quotation
+                    )
+                )
+            }
+        )
+
+        missing_text = "\n".join(
+            "- " + str(field)
+            for field in missing_fields
+        )
+
+        return (
+            prefix
+            + "QUOTATION SAVED AS INCOMPLETE\n\n"
+            + identity_message + "\n"
+            + "Quotation ID: " + str(quotation["id"]) + "\n"
+            + "Material: " + str(quotation["material"]) + "\n"
+            + "Quantity: " + str(quotation["quantity_kg"]) + " kg\n"
+            + "Price: " + str(quotation["price_per_kg"]) + "/kg\n"
+            + "GST: " + str(quotation["gst"]) + "\n"
+            + "GST rate: " + str(quotation["gst_rate"]) + "\n"
+            + "Transport: " + str(quotation["transport"]) + "\n\n"
+            + "STILL REQUIRED:\n"
+            + missing_text
+            + "\n\nThis quotation will not appear in final supplier "
+            "cost rankings until all required details are completed."
+        )
+
+    reset_whatsapp_conversation(quotation["sender_id"])
+
+    return (
+        prefix
+        + "QUOTATION COMPLETED AND SAVED\n\n"
+        + identity_message + "\n"
+        + "Quotation ID: " + str(quotation["id"]) + "\n"
+        + "Material: " + str(quotation["material"]) + "\n"
+        + "Quantity: " + str(quotation["quantity_kg"]) + " kg\n"
+        + "Price: " + str(quotation["price_per_kg"]) + "/kg\n"
+        + "GST: " + str(quotation["gst"]) + "\n"
+        + "GST rate: " + str(quotation["gst_rate"]) + "\n"
+        + "Transport: " + str(quotation["transport"]) + "\n"
+        + "Status: COMPLETE"
+    )
+
+
+# ============================================================
+# RECOVER QUOTATION SAVED BEFORE A CRASH
+# ============================================================
+
+def recover_quotation_from_message(
+    sender_id,
+    source_message_id
+):
+
+    quotation = get_quotation_by_source_message_id(
+        source_message_id,
+        source_channel="whatsapp"
+    )
+
+    if not quotation:
+        return None
+
+    if str(quotation.get("sender_id")) != str(sender_id):
+
+        raise PermissionError(
+            "This quotation belongs to another WhatsApp sender."
+        )
+
+    supplier = get_whatsapp_supplier(sender_id)
+
+    logger.warning(
+        "Recovering quotation after retry. "
+        "QuotationID=%s MessageID=%s",
+        quotation["id"],
+        source_message_id
+    )
+
+    return build_quotation_reply(
+        quotation,
+        supplier,
+        recovered=True
+    )
+
+
 # ============================================================
 # COMPLETE AN EXISTING INCOMPLETE QUOTATION
 # ============================================================
@@ -427,6 +575,10 @@ async def process_completion(
     message_text,
     conversation_data
 ):
+
+    if conversation_data.get("completion_finished"):
+
+        return conversation_data["response_text"]
 
     quotation_id = conversation_data.get("quotation_id")
 
@@ -506,9 +658,7 @@ async def process_completion(
             + str(error)
         )
 
-    reset_whatsapp_conversation(sender_id)
-
-    return (
+    reply = (
         "QUOTATION COMPLETED SUCCESSFULLY\n\n"
         + "Quotation ID: " + str(updated["id"]) + "\n"
         + "Material: " + str(updated["material"]) + "\n"
@@ -520,6 +670,19 @@ async def process_completion(
         "No duplicate was created."
     )
 
+    save_whatsapp_conversation(
+        sender_id,
+        "COMPLETING_QUOTE",
+        {
+            "quotation_id": quotation_id,
+            "completion_details": details,
+            "completion_finished": True,
+            "response_text": reply
+        }
+    )
+
+    return reply
+
 
 # ============================================================
 # COLLECT AND SAVE A NEW QUOTATION
@@ -529,7 +692,8 @@ async def process_new_quotation(
     sender_id,
     message_text,
     supplier,
-    conversation_data
+    conversation_data,
+    source_message_id=None
 ):
 
     supplier_name = get_supplier_name(supplier)
@@ -571,8 +735,23 @@ async def process_new_quotation(
                 "transport": None,
                 "transport_status": "UNKNOWN"
             },
-            "messages": []
+            "messages": [],
+            "message_ids": []
         }
+
+    pending.setdefault("messages", [])
+    pending.setdefault("message_ids", [])
+
+    if (
+        source_message_id
+        and source_message_id in pending["message_ids"]
+    ):
+
+        return (
+            "This message was already received and saved. "
+            "Please send any additional missing quotation details "
+            "in a new message."
+        )
 
     combined_quote = pending["quote"]
 
@@ -593,6 +772,9 @@ async def process_new_quotation(
         combined_quote["gst"] = new_quote["gst"]
 
     pending["messages"].append(message_text)
+
+    if source_message_id:
+        pending["message_ids"].append(source_message_id)
 
     core_missing = get_core_missing_fields(combined_quote)
 
@@ -640,7 +822,8 @@ async def process_new_quotation(
         supplier_id=supplier_id,
         transport_status=combined_quote["transport_status"],
         source_channel="whatsapp",
-        sender_id=sender_id
+        sender_id=sender_id,
+        source_message_id=source_message_id
     )
 
     if supplier:
@@ -733,9 +916,27 @@ async def process_new_quotation(
 # PROCESS INCOMING WHATSAPP TEXT
 # ============================================================
 
-async def process_incoming_text(sender_id, message_text):
+async def process_incoming_text(
+    sender_id,
+    message_text,
+    source_message_id=None
+):
+
+    if source_message_id:
+
+        recovered_reply = recover_quotation_from_message(
+            sender_id,
+            source_message_id
+        )
+
+        if recovered_reply is not None:
+            return recovered_reply
 
     state, conversation_data = get_conversation_data(sender_id)
+
+    if conversation_data.get("completion_finished"):
+
+        return conversation_data["response_text"]
 
     if message_text.strip().lower() in (
         "cancel",
@@ -761,7 +962,50 @@ async def process_incoming_text(sender_id, message_text):
         sender_id,
         message_text,
         supplier,
-        conversation_data
+        conversation_data,
+        source_message_id=source_message_id
+    )
+
+
+# ============================================================
+# EVENT LEDGER RECOVERY
+# ============================================================
+
+async def handle_existing_event(
+    sender_id,
+    message_id,
+    saved_id,
+    event
+):
+
+    if str(event.get("sender_id")) != str(sender_id):
+
+        logger.error(
+            "Event sender mismatch. MessageID=%s",
+            message_id
+        )
+
+        raise PermissionError(
+            "This provider message belongs to another sender."
+        )
+
+    mark_message_processed(saved_id)
+
+    state, conversation_data = get_conversation_data(sender_id)
+
+    if conversation_data.get("completion_finished"):
+        reset_whatsapp_conversation(sender_id)
+
+    logger.info(
+        "Recovered stored WhatsApp event. "
+        "MessageID=%s Action=%s",
+        message_id,
+        event.get("action")
+    )
+
+    await reply_to_sender(
+        sender_id,
+        event["response_text"]
     )
 
 
@@ -809,6 +1053,8 @@ async def process_webhook_payload(payload):
                 if not message_text:
                     continue
 
+                # 1. SAVE INCOMING MESSAGE
+
                 saved_id = save_message(
                     chat_id=sender_id,
                     direction="in",
@@ -819,28 +1065,155 @@ async def process_webhook_payload(payload):
                     provider_message_id=message_id
                 )
 
+                # 2. HANDLE DUPLICATE MESSAGE INSERT
+
                 if saved_id is None:
 
+                    existing_message = get_message_by_provider_id(
+                        message_id,
+                        channel="whatsapp"
+                    )
+
+                    if existing_message is None:
+
+                        logger.error(
+                            "Message insert returned no ID and "
+                            "existing message was not found. ID=%s",
+                            message_id
+                        )
+
+                        raise RuntimeError(
+                            "Could not retrieve saved WhatsApp message."
+                        )
+
+                    saved_id = existing_message["id"]
+
+                    if str(existing_message["sender_id"]) != str(sender_id):
+
+                        logger.error(
+                            "WhatsApp sender mismatch for message ID=%s",
+                            message_id
+                        )
+
+                        continue
+
+                    message_text = existing_message["text"]
+
+                # 3. CLAIM MESSAGE FOR PROCESSING
+
+                claimed = claim_message_for_processing(
+                    saved_id,
+                    stale_after_seconds=300
+                )
+
+                if not claimed:
+
                     logger.info(
-                        "Duplicate WhatsApp message ignored: %s",
+                        "WhatsApp message is already being processed "
+                        "or cannot be claimed. ID=%s",
                         message_id
                     )
 
                     continue
 
+                # 4. CHECK EVENT LEDGER
+
                 try:
+
+                    existing_event = get_whatsapp_processed_event(
+                        message_id
+                    )
+
+                    if existing_event:
+
+                        await handle_existing_event(
+                            sender_id,
+                            message_id,
+                            saved_id,
+                            existing_event
+                        )
+
+                        continue
+
+                    # 5. PROCESS BUSINESS OPERATION
 
                     reply = await process_incoming_text(
                         sender_id,
-                        message_text
+                        message_text,
+                        source_message_id=message_id
                     )
 
-                    await reply_to_sender(
-                        sender_id,
-                        reply
+                    # 6. PREPARE EVENT DETAILS
+
+                    state, conversation_data = get_conversation_data(
+                        sender_id
                     )
 
-                except Exception:
+                    quotation_id = conversation_data.get(
+                        "quotation_id"
+                    )
+
+                    recovered_quotation = (
+                        get_quotation_by_source_message_id(
+                            message_id,
+                            source_channel="whatsapp"
+                        )
+                    )
+
+                    if recovered_quotation:
+                        quotation_id = recovered_quotation["id"]
+
+                    action = "MESSAGE"
+
+                    if message_text.strip().lower() in (
+                        "cancel",
+                        "cancelquote",
+                        "/cancelquote"
+                    ):
+
+                        action = "CANCEL"
+
+                    elif (
+                        state == "COMPLETING_QUOTE"
+                        or "QUOTATION COMPLETED SUCCESSFULLY" in reply
+                    ):
+
+                        action = "COMPLETION"
+
+                    elif quotation_id is not None:
+
+                        action = "QUOTATION"
+
+                    # 7. SAVE EVENT BEFORE MARKING PROCESSED
+
+                    event = save_whatsapp_processed_event(
+                        provider_message_id=message_id,
+                        sender_id=sender_id,
+                        action=action,
+                        response_text=reply,
+                        quotation_id=quotation_id
+                    )
+
+                    # 8. MARK MESSAGE PROCESSED
+
+                    marked = mark_message_processed(saved_id)
+
+                    if not marked:
+
+                        raise RuntimeError(
+                            "Could not mark WhatsApp message as processed."
+                        )
+
+                    # 9. CLEAN UP COMPLETED CONVERSATION
+
+                    state, conversation_data = get_conversation_data(
+                        sender_id
+                    )
+
+                    if conversation_data.get("completion_finished"):
+                        reset_whatsapp_conversation(sender_id)
+
+                except Exception as error:
 
                     logger.exception(
                         "WhatsApp message processing failed. "
@@ -851,25 +1224,92 @@ async def process_webhook_payload(payload):
 
                     try:
 
-                        await reply_to_sender(
-                            sender_id,
-                            "FactoryMate received your message, "
-                            "but could not process it. "
-                            "Please try again later."
+                        mark_message_failed(
+                            saved_id,
+                            str(error)
                         )
 
                     except Exception:
 
                         logger.exception(
-                            "Could not send WhatsApp error response."
+                            "Could not mark WhatsApp message as failed. "
+                            "MessageID=%s",
+                            message_id
                         )
+
+                    raise RuntimeError(
+                        "WhatsApp message processing failed."
+                    ) from error
+
+                # 10. SEND REPLY AFTER BUSINESS RESULT IS DURABLE
+
+                try:
+
+                    await reply_to_sender(
+                        sender_id,
+                        event["response_text"]
+                    )
+
+                except Exception as error:
+
+                    logger.exception(
+                        "WhatsApp reply delivery failed. "
+                        "Sender=%s MessageID=%s",
+                        sender_id,
+                        message_id
+                    )
+
+                    try:
+
+                        mark_message_failed(
+                            saved_id,
+                            "Reply delivery failed: " + str(error)
+                        )
+
+                    except Exception:
+
+                        logger.exception(
+                            "Could not mark failed reply for retry. "
+                            "MessageID=%s",
+                            message_id
+                        )
+
+                    raise RuntimeError(
+                        "WhatsApp reply delivery failed."
+                    ) from error
+
+            # ====================================================
+            # DELIVERY STATUS EVENTS
+            # ====================================================
 
             for status in value.get("statuses", []):
 
-                logger.info(
-                    "WhatsApp delivery status received: %s",
-                    status.get("status")
-                )
+                delivery_status = status.get("status")
+
+                if delivery_status == "failed":
+
+                    logger.error(
+                        "WHATSAPP DELIVERY FAILED | "
+                        "Message ID: %s | "
+                        "Recipient: %s | "
+                        "Errors: %s",
+                        status.get("id"),
+                        status.get("recipient_id"),
+                        json.dumps(
+                            status.get("errors", []),
+                            ensure_ascii=False
+                        )
+                    )
+
+                else:
+
+                    logger.info(
+                        "WhatsApp delivery status received: %s | "
+                        "Message ID: %s | Recipient: %s",
+                        delivery_status,
+                        status.get("id"),
+                        status.get("recipient_id")
+                    )
 
     return {"status": "received"}
 
@@ -901,7 +1341,18 @@ async def receive_webhook(request: Request):
             detail="Invalid JSON payload."
         )
 
-    return await process_webhook_payload(payload)
+    try:
+
+        return await process_webhook_payload(payload)
+
+    except Exception as error:
+
+        logger.exception("WhatsApp webhook processing failed.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Webhook processing failed. Retry may be attempted."
+        ) from error
 
 
 # ============================================================

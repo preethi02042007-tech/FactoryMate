@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 
 
+# ============================================================
 # FACTORYMATE SHARED DATABASE
+# ============================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "assistant.db"
@@ -16,6 +18,10 @@ def get_connection():
     connection.row_factory = sqlite3.Row
     return connection
 
+
+# ============================================================
+# DATABASE INITIALIZATION AND MIGRATIONS
+# ============================================================
 
 def initialize_database():
     """Create tables and safely migrate existing data."""
@@ -88,7 +94,9 @@ def initialize_database():
             )
         """)
 
+        # ----------------------------------------------------
         # MESSAGE TABLE MIGRATIONS
+        # ----------------------------------------------------
 
         message_columns = {
             row["name"]
@@ -115,8 +123,6 @@ def initialize_database():
                 ADD COLUMN provider_message_id TEXT
             """)
 
-        # UNIQUE PROVIDER MESSAGE IDENTIFICATION
-
         connection.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS
             idx_messages_channel_provider_id
@@ -124,7 +130,58 @@ def initialize_database():
             WHERE provider_message_id IS NOT NULL
         """)
 
+        # ----------------------------------------------------
+        # WHATSAPP MESSAGE PROCESSING / RETRY MIGRATIONS
+        # ----------------------------------------------------
+
+        message_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(messages)"
+            ).fetchall()
+        }
+
+        if "processing_status" not in message_columns:
+            connection.execute("""
+                ALTER TABLE messages
+                ADD COLUMN processing_status TEXT NOT NULL
+                DEFAULT 'PROCESSED'
+            """)
+
+        if "processing_attempts" not in message_columns:
+            connection.execute("""
+                ALTER TABLE messages
+                ADD COLUMN processing_attempts INTEGER NOT NULL
+                DEFAULT 0
+            """)
+
+        if "processing_started_at" not in message_columns:
+            connection.execute("""
+                ALTER TABLE messages
+                ADD COLUMN processing_started_at TEXT
+            """)
+
+        if "processed_at" not in message_columns:
+            connection.execute("""
+                ALTER TABLE messages
+                ADD COLUMN processed_at TEXT
+            """)
+
+        if "last_error" not in message_columns:
+            connection.execute("""
+                ALTER TABLE messages
+                ADD COLUMN last_error TEXT
+            """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_messages_processing_status
+            ON messages(channel, processing_status)
+        """)
+
+        # ----------------------------------------------------
         # WHATSAPP CONVERSATION STATE
+        # ----------------------------------------------------
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS whatsapp_conversations (
@@ -136,7 +193,40 @@ def initialize_database():
             )
         """)
 
+        # ----------------------------------------------------
+        # WHATSAPP PROCESSED EVENT LEDGER
+        # ----------------------------------------------------
+        #
+        # Stores completed business operations for incoming
+        # WhatsApp messages.
+        #
+        # A provider message ID can only be recorded once.
+        # The saved response allows a retry to reuse the
+        # original result instead of repeating the operation.
+        #
+        # ----------------------------------------------------
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS whatsapp_processed_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_message_id TEXT NOT NULL UNIQUE,
+                sender_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                quotation_id INTEGER,
+                response_text TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_whatsapp_events_sender
+            ON whatsapp_processed_events(sender_id)
+        """)
+
+        # ----------------------------------------------------
         # QUOTATION TABLE MIGRATIONS
+        # ----------------------------------------------------
 
         quotation_columns = {
             row["name"]
@@ -163,7 +253,9 @@ def initialize_database():
                 ADD COLUMN transport_status TEXT
             """)
 
+        # ----------------------------------------------------
         # WHATSAPP QUOTATION OWNERSHIP MIGRATIONS
+        # ----------------------------------------------------
 
         if "source_channel" not in quotation_columns:
             connection.execute("""
@@ -177,7 +269,29 @@ def initialize_database():
                 ADD COLUMN sender_id TEXT
             """)
 
-        # INDEX FOR CHANNEL AND SENDER LOOKUPS
+        # ----------------------------------------------------
+        # QUOTATION SOURCE MESSAGE DEDUPLICATION
+        # ----------------------------------------------------
+
+        quotation_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(quotations)"
+            ).fetchall()
+        }
+
+        if "source_message_id" not in quotation_columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN source_message_id TEXT
+            """)
+
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_quotations_channel_source_message
+            ON quotations(source_channel, source_message_id)
+            WHERE source_message_id IS NOT NULL
+        """)
 
         connection.execute("""
             CREATE INDEX IF NOT EXISTS
@@ -185,8 +299,10 @@ def initialize_database():
             ON quotations(source_channel, sender_id)
         """)
 
+        # ----------------------------------------------------
         # CLASSIFY ONLY LEGACY QUOTATIONS
         # Existing quotation statuses are preserved.
+        # ----------------------------------------------------
 
         rows = connection.execute("""
             SELECT
@@ -248,9 +364,9 @@ def initialize_database():
         connection.commit()
 
 
-# ==========================================
+# ============================================================
 # WHATSAPP CONVERSATION HELPERS
-# ==========================================
+# ============================================================
 
 def get_whatsapp_conversation(sender_id):
     """Retrieve the saved conversation for a WhatsApp sender."""
@@ -338,9 +454,98 @@ def reset_whatsapp_conversation(sender_id):
     )
 
 
-# ==========================================
+# ============================================================
+# WHATSAPP PROCESSED EVENT HELPERS
+# ============================================================
+
+def get_whatsapp_processed_event(provider_message_id):
+    """Retrieve a previously completed WhatsApp business event."""
+
+    if not provider_message_id:
+        return None
+
+    with get_connection() as connection:
+
+        row = connection.execute("""
+            SELECT *
+            FROM whatsapp_processed_events
+            WHERE provider_message_id = ?
+            LIMIT 1
+        """, (str(provider_message_id),)).fetchone()
+
+    return dict(row) if row else None
+
+
+def save_whatsapp_processed_event(
+    provider_message_id,
+    sender_id,
+    action,
+    response_text,
+    quotation_id=None
+):
+    """Record a completed WhatsApp business operation exactly once.
+
+    Returns the saved event.
+    Raises PermissionError if the same provider message ID
+    is associated with a different sender.
+    """
+
+    if not provider_message_id:
+        raise ValueError("Provider message ID is required.")
+
+    if not sender_id:
+        raise ValueError("WhatsApp sender ID is required.")
+
+    if not action or not isinstance(action, str):
+        raise ValueError("A valid event action is required.")
+
+    if not isinstance(response_text, str):
+        raise ValueError("Event response must be text.")
+
+    with get_connection() as connection:
+
+        connection.execute("""
+            INSERT OR IGNORE INTO whatsapp_processed_events (
+                provider_message_id,
+                sender_id,
+                action,
+                quotation_id,
+                response_text
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            str(provider_message_id),
+            str(sender_id),
+            action,
+            quotation_id,
+            response_text
+        ))
+
+        row = connection.execute("""
+            SELECT *
+            FROM whatsapp_processed_events
+            WHERE provider_message_id = ?
+            LIMIT 1
+        """, (str(provider_message_id),)).fetchone()
+
+        if row is None:
+            raise RuntimeError(
+                "Could not retrieve the saved WhatsApp event."
+            )
+
+        event = dict(row)
+
+        if event["sender_id"] != str(sender_id):
+            raise PermissionError(
+                "WhatsApp event belongs to a different sender."
+            )
+
+        return event
+
+
+# ============================================================
 # DATABASE INITIALIZATION
-# ==========================================
+# ============================================================
 
 if __name__ == "__main__":
 
