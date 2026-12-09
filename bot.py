@@ -57,7 +57,12 @@ from approval_service import (
     get_recent_decisions,
     record_owner_decision,
 )
-from quoting.calculator import format_inr, to_decimal
+from quoting.calculator import (
+    derive_quantity_kg_from_pieces,
+    format_inr,
+    resolve_quantity_kg,
+    to_decimal,
+)
 from quoting.extractor import (
     extract_job_details,
     format_extracted_job_confirmation,
@@ -2341,6 +2346,8 @@ def _begin_newquote_extraction(context, description_text, gemini_call=None):
             "fields": {
                 "material": None,
                 "quantity_kg": None,
+                "quantity_pieces": None,
+                "unit_weight_kg": None,
                 "size_or_specs": None,
                 "hours_estimate": None,
                 "deadline": None,
@@ -2394,6 +2401,18 @@ def _format_quote_breakdown(quote):
 
 def _prompt_next_after_fields(context, state):
     fields = state["fields"]
+
+    # Deterministic piece x unit_weight derivation (never overwrites explicit quantity_kg)
+    qty_res = resolve_quantity_kg(fields)
+    if qty_res["derived"]:
+        fields["quantity_kg"] = qty_res["quantity_kg"]
+    elif qty_res["needs_unit_weight"]:
+        state["step"] = "ask_missing_unit_weight_kg"
+        return (
+            f"Quantity is {fields['quantity_pieces']} pieces, but unit weight per piece "
+            "is missing (not guessed). Enter weight of 1 piece in kg (e.g. 0.5):"
+        )
+
     missing_req = [
         key for key in ("material", "quantity_kg", "hours_estimate")
         if fields.get(key) is None
@@ -2453,6 +2472,10 @@ def _apply_field_edit(fields, text):
         "qty": "quantity_kg",
         "quantity": "quantity_kg",
         "quantity_kg": "quantity_kg",
+        "pieces": "quantity_pieces",
+        "quantity_pieces": "quantity_pieces",
+        "unit_weight": "unit_weight_kg",
+        "unit_weight_kg": "unit_weight_kg",
         "size": "size_or_specs",
         "specs": "size_or_specs",
         "spec": "size_or_specs",
@@ -2463,11 +2486,15 @@ def _apply_field_edit(fields, text):
     }
     target = key_map.get(key_raw.strip().lower())
     if not target:
-        return f"Unknown field '{key_raw.strip()}'. Use material, quantity, size, hours, or deadline."
+        return f"Unknown field '{key_raw.strip()}'. Use material, quantity, pieces, unit_weight, size, hours, or deadline."
 
     val_clean = val_raw.strip()
     if target == "quantity_kg":
         fields[target] = to_decimal(val_clean, "quantity_kg", allow_zero=False)
+    elif target == "quantity_pieces":
+        fields[target] = to_decimal(val_clean, "quantity_pieces", allow_zero=False)
+    elif target == "unit_weight_kg":
+        fields[target] = to_decimal(val_clean, "unit_weight_kg", allow_zero=False)
     elif target == "hours_estimate":
         fields[target] = to_decimal(val_clean, "hours_estimate", allow_zero=True)
     else:
@@ -2490,6 +2517,8 @@ async def _handle_newquote_text(update, context, message_text):
             state["fields"] = {
                 "material": None,
                 "quantity_kg": None,
+                "quantity_pieces": None,
+                "unit_weight_kg": None,
                 "size_or_specs": None,
                 "hours_estimate": None,
                 "deadline": None,
@@ -2548,7 +2577,12 @@ async def _handle_newquote_text(update, context, message_text):
                 "or /cancelnewquote to cancel."
             )
 
-    elif step in ("ask_missing_material", "ask_missing_quantity_kg", "ask_missing_hours_estimate"):
+    elif step in (
+        "ask_missing_material",
+        "ask_missing_quantity_kg",
+        "ask_missing_unit_weight_kg",
+        "ask_missing_hours_estimate",
+    ):
         try:
             if step == "ask_missing_material":
                 if not message_text.strip():
@@ -2556,6 +2590,13 @@ async def _handle_newquote_text(update, context, message_text):
                 state["fields"]["material"] = message_text.strip()
             elif step == "ask_missing_quantity_kg":
                 state["fields"]["quantity_kg"] = to_decimal(message_text, "quantity_kg", allow_zero=False)
+            elif step == "ask_missing_unit_weight_kg":
+                unit_wt = to_decimal(message_text, "unit_weight_kg", allow_zero=False)
+                state["fields"]["unit_weight_kg"] = unit_wt
+                if state["fields"].get("quantity_kg") is None and state["fields"].get("quantity_pieces") is not None:
+                    state["fields"]["quantity_kg"] = derive_quantity_kg_from_pieces(
+                        state["fields"]["quantity_pieces"], unit_wt
+                    )
             elif step == "ask_missing_hours_estimate":
                 state["fields"]["hours_estimate"] = to_decimal(message_text, "hours_estimate", allow_zero=True)
             state["step"] = "confirm_extracted"

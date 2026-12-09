@@ -14,9 +14,11 @@ from quotation_service import save_quotation
 from supplier_service import register_supplier
 from quoting.calculator import (
     calculate_customer_quote,
+    derive_quantity_kg_from_pieces,
     evaluate_proposed_price,
     format_inr,
     quantize_money,
+    resolve_quantity_kg,
 )
 from quoting.extractor import (
     extract_job_details,
@@ -908,5 +910,152 @@ def test_telegram_newquote_voice_flow_confirms_before_calculation(tmp_path, monk
         assert "EXTRACTED JOB DETAILS" in msg_voice.replies[-1]
         assert "Aluminium 6061" in msg_voice.replies[-1]
         assert ctx.user_data["newquote_state"]["step"] == "confirm_extracted"
+
+    asyncio.run(run())
+
+
+def test_piece_quantity_derivation_decimal_and_validation():
+    """Verify pieces x unit_weight_kg uses Decimal, preserves explicit kg, and rejects bad inputs."""
+
+    # Both pieces and unit weight -> exact Decimal product
+    assert derive_quantity_kg_from_pieces("200", "0.25") == Decimal("50.00")
+    assert derive_quantity_kg_from_pieces("3", "0.1") == Decimal("0.3")
+
+    res_derived = resolve_quantity_kg({
+        "quantity_kg": None,
+        "quantity_pieces": Decimal("150"),
+        "unit_weight_kg": Decimal("0.4"),
+    })
+    assert res_derived["derived"] is True
+    assert res_derived["needs_unit_weight"] is False
+    assert res_derived["quantity_kg"] == Decimal("60.0")
+
+    # Explicit quantity_kg must never be overwritten by pieces x unit_weight_kg
+    res_explicit = resolve_quantity_kg({
+        "quantity_kg": Decimal("100"),
+        "quantity_pieces": Decimal("150"),
+        "unit_weight_kg": Decimal("0.4"),
+    })
+    assert res_explicit["derived"] is False
+    assert res_explicit["needs_unit_weight"] is False
+    assert res_explicit["quantity_kg"] == Decimal("100")
+
+    # Pieces without unit weight -> needs owner input, never guessed
+    res_needs_wt = resolve_quantity_kg({
+        "quantity_kg": None,
+        "quantity_pieces": Decimal("100"),
+        "unit_weight_kg": None,
+    })
+    assert res_needs_wt["derived"] is False
+    assert res_needs_wt["needs_unit_weight"] is True
+    assert res_needs_wt["quantity_kg"] is None
+
+    # Missing all quantity fields
+    res_none = resolve_quantity_kg({
+        "quantity_kg": None,
+        "quantity_pieces": None,
+        "unit_weight_kg": None,
+    })
+    assert res_none == {"quantity_kg": None, "derived": False, "needs_unit_weight": False}
+
+    # Zero, negative, invalid, and raw float rejection
+    for bad_pieces, bad_wt in [
+        ("0", "0.5"),
+        ("-10", "0.5"),
+        ("10", "0"),
+        ("10", "-0.5"),
+        ("abc", "0.5"),
+        ("10", "xyz"),
+    ]:
+        with pytest.raises(ValueError):
+            derive_quantity_kg_from_pieces(bad_pieces, bad_wt)
+
+    with pytest.raises(TypeError):
+        derive_quantity_kg_from_pieces(10, 0.25)
+
+
+def test_extractor_supports_nullable_pieces_and_unit_weight():
+    """Extractor accepts nullable quantity_pieces and unit_weight_kg and rejects zero/negative."""
+
+    def fake_gemini_with_pieces(prompt):
+        return (
+            '{"material": "Mild Steel Sheet", "quantity_kg": null, '
+            '"quantity_pieces": 250, "unit_weight_kg": 0.4, '
+            '"size_or_specs": "2mm bracket", "hours_estimate": 6, "deadline": "Monday"}'
+        )
+
+    res = extract_job_details(
+        "250 MS brackets 400g each, 6 hours, due Monday",
+        gemini_call=fake_gemini_with_pieces,
+    )
+    assert res["success"] is True
+    assert res["fields"]["quantity_kg"] is None
+    assert res["fields"]["quantity_pieces"] == Decimal("250")
+    assert res["fields"]["unit_weight_kg"] == Decimal("0.4")
+
+    with pytest.raises(ValueError):
+        validate_job_extraction({
+            "material": "Steel",
+            "quantity_kg": None,
+            "quantity_pieces": 0,
+            "unit_weight_kg": 0.5,
+            "size_or_specs": None,
+            "hours_estimate": 4,
+            "deadline": None,
+        })
+
+    with pytest.raises(ValueError):
+        validate_job_extraction({
+            "material": "Steel",
+            "quantity_kg": None,
+            "quantity_pieces": 100,
+            "unit_weight_kg": -1,
+            "size_or_specs": None,
+            "hours_estimate": 4,
+            "deadline": None,
+        })
+
+
+def test_telegram_newquote_pieces_missing_unit_weight_prompts_and_derives(tmp_path, monkeypatch):
+    """Telegram /newquote asks owner for missing unit weight when only pieces are given, then derives kg."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "Mild Steel Sheet", "quantity_kg": null, '
+            '"quantity_pieces": 200, "unit_weight_kg": null, '
+            '"size_or_specs": "bracket", "hours_estimate": 5, "deadline": null}'
+        ),
+    )
+
+    async def run():
+        ctx = _make_context(["200 MS brackets, 5 hours"])
+        upd1, msg1 = _make_update(999001)
+        await bot.newquote_command(upd1, ctx)
+        assert "Quantity (pieces): 200" in msg1.replies[-1]
+        assert "Unit Weight (kg/piece): Missing" in msg1.replies[-1]
+
+        # Confirm -> asks for missing unit weight per piece (never guessed)
+        upd2, msg2 = _make_update(999001, text="CONFIRM")
+        await bot.on_text(upd2, ctx)
+        assert "unit weight per piece is missing" in msg2.replies[-1].lower()
+        assert ctx.user_data["newquote_state"]["step"] == "ask_missing_unit_weight_kg"
+
+        # Invalid zero unit weight rejected
+        upd_bad, msg_bad = _make_update(999001, text="0")
+        await bot.on_text(upd_bad, ctx)
+        assert "Invalid input" in msg_bad.replies[-1]
+
+        # Valid unit weight 0.25 -> deterministically derives 50.00 kg
+        upd3, msg3 = _make_update(999001, text="0.25")
+        await bot.on_text(upd3, ctx)
+        assert "Quantity (kg): 50.00" in msg3.replies[-1]
+        assert ctx.user_data["newquote_state"]["fields"]["quantity_kg"] == Decimal("50.00")
+
+        # Confirm proceeds to landed rate prompt
+        upd4, msg4 = _make_update(999001, text="CONFIRM")
+        await bot.on_text(upd4, ctx)
+        assert "enter the material rate in rs/kg" in msg4.replies[-1].lower()
 
     asyncio.run(run())

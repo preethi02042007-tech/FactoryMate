@@ -80,6 +80,66 @@ def quantize_money(value):
     return value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
 
+def derive_quantity_kg_from_pieces(quantity_pieces, unit_weight_kg):
+    """Derive total weight in kg deterministically using Decimal: pieces x unit_weight_kg.
+
+    Rejects zero, negative, non-numeric values, and raw floats.
+    """
+
+    pieces_dec = to_decimal(quantity_pieces, "quantity_pieces", allow_zero=False)
+    unit_weight_dec = to_decimal(unit_weight_kg, "unit_weight_kg", allow_zero=False)
+    return pieces_dec * unit_weight_dec
+
+
+def resolve_quantity_kg(fields):
+    """Resolve total quantity_kg without overwriting an explicit kg quantity.
+
+    Rules:
+    1. If quantity_kg is explicitly supplied, preserve it without recalculating.
+    2. Else if both quantity_pieces and unit_weight_kg are present, derive pieces x unit_weight_kg.
+    3. Else if quantity_pieces is present without unit_weight_kg, signal that owner input is needed.
+    4. Otherwise quantity_kg remains None.
+    """
+
+    explicit_kg = fields.get("quantity_kg")
+    pieces = fields.get("quantity_pieces")
+    unit_wt = fields.get("unit_weight_kg")
+
+    if explicit_kg is not None:
+        kg_dec = to_decimal(explicit_kg, "quantity_kg", allow_zero=False)
+        if pieces is not None:
+            to_decimal(pieces, "quantity_pieces", allow_zero=False)
+        if unit_wt is not None:
+            to_decimal(unit_wt, "unit_weight_kg", allow_zero=False)
+        return {
+            "quantity_kg": kg_dec,
+            "derived": False,
+            "needs_unit_weight": False,
+        }
+
+    if pieces is not None and unit_wt is not None:
+        derived_kg = derive_quantity_kg_from_pieces(pieces, unit_wt)
+        return {
+            "quantity_kg": derived_kg,
+            "derived": True,
+            "needs_unit_weight": False,
+        }
+
+    if pieces is not None:
+        to_decimal(pieces, "quantity_pieces", allow_zero=False)
+        return {
+            "quantity_kg": None,
+            "derived": False,
+            "needs_unit_weight": True,
+        }
+
+    return {
+        "quantity_kg": None,
+        "derived": False,
+        "needs_unit_weight": False,
+    }
+
+
 def format_inr(value):
     """Format a Decimal money amount cleanly with 2 decimal places and commas."""
 

@@ -17,6 +17,16 @@ GEMINI_EXTRACTOR_MODEL = "gemini-3.5-flash-lite"
 JOB_EXTRACTION_KEYS = (
     "material",
     "quantity_kg",
+    "quantity_pieces",
+    "unit_weight_kg",
+    "size_or_specs",
+    "hours_estimate",
+    "deadline",
+)
+
+CORE_EXTRACTION_KEYS = (
+    "material",
+    "quantity_kg",
     "size_or_specs",
     "hours_estimate",
     "deadline",
@@ -25,10 +35,12 @@ JOB_EXTRACTION_KEYS = (
 JOB_EXTRACTION_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": list(JOB_EXTRACTION_KEYS),
+    "required": list(CORE_EXTRACTION_KEYS),
     "properties": {
         "material": {"type": ["string", "null"]},
         "quantity_kg": {"type": ["number", "null"]},
+        "quantity_pieces": {"type": ["number", "null"]},
+        "unit_weight_kg": {"type": ["number", "null"]},
         "size_or_specs": {"type": ["string", "null"]},
         "hours_estimate": {"type": ["number", "null"]},
         "deadline": {"type": ["string", "null"]},
@@ -38,6 +50,8 @@ JOB_EXTRACTION_SCHEMA = {
 FIELD_LABELS = {
     "material": "Material",
     "quantity_kg": "Quantity (kg)",
+    "quantity_pieces": "Quantity (pieces)",
+    "unit_weight_kg": "Unit Weight (kg/piece)",
     "size_or_specs": "Size / Specifications",
     "hours_estimate": "Estimated Hours",
     "deadline": "Deadline",
@@ -90,15 +104,16 @@ def _parse_optional_decimal(value, field_name, *, allow_zero=False):
 
 
 def validate_job_extraction(payload):
-    """Validate extracted job JSON strictly against the 5-field schema."""
+    """Validate extracted job JSON strictly against the extraction schema."""
 
     if not isinstance(payload, dict):
         raise ValueError("Extracted output must be a JSON object.")
 
     keys = set(payload.keys())
-    expected = set(JOB_EXTRACTION_KEYS)
-    missing_keys = expected - keys
-    extra_keys = keys - expected
+    required = set(CORE_EXTRACTION_KEYS)
+    allowed = set(JOB_EXTRACTION_KEYS)
+    missing_keys = required - keys
+    extra_keys = keys - allowed
     if missing_keys:
         raise ValueError(
             f"Missing required schema keys: {', '.join(sorted(missing_keys))}"
@@ -112,6 +127,12 @@ def validate_job_extraction(payload):
         "material": _parse_optional_str(payload["material"], "material"),
         "quantity_kg": _parse_optional_decimal(
             payload["quantity_kg"], "quantity_kg", allow_zero=False
+        ),
+        "quantity_pieces": _parse_optional_decimal(
+            payload.get("quantity_pieces"), "quantity_pieces", allow_zero=False
+        ),
+        "unit_weight_kg": _parse_optional_decimal(
+            payload.get("unit_weight_kg"), "unit_weight_kg", allow_zero=False
         ),
         "size_or_specs": _parse_optional_str(
             payload["size_or_specs"], "size_or_specs"
@@ -145,24 +166,26 @@ def _default_gemini_call(prompt):
 def _build_extraction_prompt(description_text, retry_error=None):
     base = (
         "Extract customer manufacturing job details from the text below.\n"
-        "Return ONLY valid JSON with EXACTLY these 5 keys:\n"
+        "Return ONLY valid JSON with EXACTLY these 7 keys:\n"
         '  "material": string or null,\n'
-        '  "quantity_kg": number in kg or null,\n'
+        '  "quantity_kg": number in kg (only if total kg is explicitly stated) or null,\n'
+        '  "quantity_pieces": number of pieces (if stated) or null,\n'
+        '  "unit_weight_kg": weight of one piece in kg (if stated) or null,\n'
         '  "size_or_specs": string or null,\n'
         '  "hours_estimate": number of labour/machine hours or null,\n'
         '  "deadline": string or null\n\n'
         "STRICT RULES:\n"
-        "- Do NOT calculate prices, costs, or margins.\n"
-        "- Do NOT guess, assume, or invent missing quantities, hours, or deadlines.\n"
-        "- If any field is not explicitly stated, set its value to null.\n"
-        "- Convert nothing into fabricated numbers.\n\n"
+        "- Do NOT calculate prices, costs, margins, or total weight.\n"
+        "- Do NOT multiply quantity_pieces by unit_weight_kg; extract only what is explicitly stated.\n"
+        "- Do NOT guess, assume, or invent missing quantities, unit weights, hours, or deadlines.\n"
+        "- If any field is not explicitly stated, set its value to null.\n\n"
         f"Job description:\n{description_text}"
     )
     if retry_error:
         base += (
             "\n\nYour previous response was malformed ("
             f"{retry_error}). Return strictly a single JSON object containing only "
-            "the 5 keys above and nothing else."
+            "the 7 keys above and nothing else."
         )
     return base
 
@@ -232,12 +255,27 @@ def format_extracted_job_confirmation(fields):
         display = str(val) if val is not None else "Missing (null — will ask)"
         lines.append(f"- {FIELD_LABELS[key]}: {display}")
 
-    missing_required = [
-        FIELD_LABELS[k]
-        for k in ("material", "quantity_kg", "hours_estimate")
-        if fields.get(k) is None
-    ]
+    missing_required = []
+    if fields.get("material") is None:
+        missing_required.append(FIELD_LABELS["material"])
+    if fields.get("quantity_kg") is None:
+        if fields.get("quantity_pieces") is not None and fields.get("unit_weight_kg") is None:
+            missing_required.append(FIELD_LABELS["unit_weight_kg"])
+        elif fields.get("quantity_pieces") is None:
+            missing_required.append(FIELD_LABELS["quantity_kg"])
+    if fields.get("hours_estimate") is None:
+        missing_required.append(FIELD_LABELS["hours_estimate"])
+
     lines.append("")
+    if (
+        fields.get("quantity_kg") is None
+        and fields.get("quantity_pieces") is not None
+        and fields.get("unit_weight_kg") is not None
+    ):
+        lines.append(
+            "Note: Total weight (kg) will be derived deterministically as "
+            f"{fields['quantity_pieces']} x {fields['unit_weight_kg']} kg on confirmation."
+        )
     if missing_required:
         lines.append(
             "Missing required fields for cost calculation: "
