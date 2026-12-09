@@ -930,14 +930,16 @@ def test_piece_quantity_derivation_decimal_and_validation():
     assert res_derived["needs_unit_weight"] is False
     assert res_derived["quantity_kg"] == Decimal("60.0")
 
-    # Explicit quantity_kg must never be overwritten by pieces x unit_weight_kg
+    # Explicit quantity_kg within <= 1% of pieces x unit_weight_kg preserves explicit value
     res_explicit = resolve_quantity_kg({
         "quantity_kg": Decimal("100"),
-        "quantity_pieces": Decimal("150"),
-        "unit_weight_kg": Decimal("0.4"),
+        "quantity_pieces": Decimal("200"),
+        "unit_weight_kg": Decimal("0.505"),  # 101.0 kg vs 100.0 kg -> 1.00%
     })
     assert res_explicit["derived"] is False
     assert res_explicit["needs_unit_weight"] is False
+    assert res_explicit["has_discrepancy"] is False
+    assert res_explicit["difference_pct"] == Decimal("1.00")
     assert res_explicit["quantity_kg"] == Decimal("100")
 
     # Pieces without unit weight -> needs owner input, never guessed
@@ -948,6 +950,7 @@ def test_piece_quantity_derivation_decimal_and_validation():
     })
     assert res_needs_wt["derived"] is False
     assert res_needs_wt["needs_unit_weight"] is True
+    assert res_needs_wt["has_discrepancy"] is False
     assert res_needs_wt["quantity_kg"] is None
 
     # Missing all quantity fields
@@ -956,7 +959,9 @@ def test_piece_quantity_derivation_decimal_and_validation():
         "quantity_pieces": None,
         "unit_weight_kg": None,
     })
-    assert res_none == {"quantity_kg": None, "derived": False, "needs_unit_weight": False}
+    assert res_none["quantity_kg"] is None
+    assert res_none["has_discrepancy"] is False
+    assert res_none["needs_unit_weight"] is False
 
     # Zero, negative, invalid, and raw float rejection
     for bad_pieces, bad_wt in [
@@ -1057,5 +1062,76 @@ def test_telegram_newquote_pieces_missing_unit_weight_prompts_and_derives(tmp_pa
         upd4, msg4 = _make_update(999001, text="CONFIRM")
         await bot.on_text(upd4, ctx)
         assert "enter the material rate in rs/kg" in msg4.replies[-1].lower()
+
+    asyncio.run(run())
+
+
+def test_quantity_discrepancy_over_1_percent_and_within_1_percent():
+    """Discrepancy >1% blocks silent selection and returns both quantities; <=1% keeps explicit."""
+
+    # Explicit 100 kg vs 200 pcs x 0.4 kg = 80 kg -> 20% difference -> MUST flag discrepancy
+    conflict = resolve_quantity_kg({
+        "quantity_kg": Decimal("100"),
+        "quantity_pieces": Decimal("200"),
+        "unit_weight_kg": Decimal("0.4"),
+    })
+    assert conflict["has_discrepancy"] is True
+    assert conflict["quantity_kg"] is None
+    assert conflict["explicit_quantity_kg"] == Decimal("100")
+    assert conflict["derived_quantity_kg"] == Decimal("80.0")
+    assert conflict["difference_pct"] == Decimal("20.00")
+
+    # Within 1%: explicit 100 kg vs 100 pcs x 1.005 kg = 100.5 kg -> 0.50% -> preserves explicit 100 kg
+    within = resolve_quantity_kg({
+        "quantity_kg": Decimal("100"),
+        "quantity_pieces": Decimal("100"),
+        "unit_weight_kg": Decimal("1.005"),
+    })
+    assert within["has_discrepancy"] is False
+    assert within["quantity_kg"] == Decimal("100")
+    assert within["difference_pct"] == Decimal("0.50")
+
+
+def test_telegram_newquote_blocks_on_quantity_discrepancy_until_resolved(tmp_path, monkeypatch):
+    """Telegram /newquote shows both values, blocks calculation on >1% mismatch, and proceeds only after choice."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "Mild Steel Sheet", "quantity_kg": 100, '
+            '"quantity_pieces": 200, "unit_weight_kg": 0.4, '
+            '"size_or_specs": "2mm", "hours_estimate": 8, "deadline": "Friday"}'
+        ),
+    )
+
+    async def run():
+        ctx = _make_context(["100 kg (200 pcs at 0.4 kg/pc) Mild Steel Sheet, 8 hours"])
+        upd1, msg1 = _make_update(999001)
+        await bot.newquote_command(upd1, ctx)
+        assert "EXTRACTED JOB DETAILS" in msg1.replies[-1]
+
+        # Owner confirms -> blocked by >1% quantity discrepancy (100 kg vs 80 kg = 20%)
+        upd2, msg2 = _make_update(999001, text="CONFIRM")
+        await bot.on_text(upd2, ctx)
+        reply = msg2.replies[-1]
+        assert "QUANTITY DISCREPANCY DETECTED" in reply
+        assert "100.00 kg" in reply
+        assert "80.00 kg" in reply
+        assert "20.00%" in reply
+        assert ctx.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
+
+        # Invalid text does not unlock calculation
+        upd_bad, msg_bad = _make_update(999001, text="CONFIRM")
+        await bot.on_text(upd_bad, ctx)
+        assert "Discrepancy not yet resolved" in msg_bad.replies[-1]
+        assert ctx.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
+
+        # Owner explicitly picks DERIVED -> unlocks and advances to material rate prompt with 80.0 kg
+        upd3, msg3 = _make_update(999001, text="DERIVED")
+        await bot.on_text(upd3, ctx)
+        assert ctx.user_data["newquote_state"]["fields"]["quantity_kg"] == Decimal("80.0")
+        assert ctx.user_data["newquote_state"]["step"] == "awaiting_material_rate"
+        assert "enter the material rate in rs/kg" in msg3.replies[-1].lower()
 
     asyncio.run(run())

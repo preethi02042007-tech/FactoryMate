@@ -60,6 +60,7 @@ from approval_service import (
 from quoting.calculator import (
     derive_quantity_kg_from_pieces,
     format_inr,
+    quantize_money,
     resolve_quantity_kg,
     to_decimal,
 )
@@ -2402,16 +2403,34 @@ def _format_quote_breakdown(quote):
 def _prompt_next_after_fields(context, state):
     fields = state["fields"]
 
-    # Deterministic piece x unit_weight derivation (never overwrites explicit quantity_kg)
-    qty_res = resolve_quantity_kg(fields)
-    if qty_res["derived"]:
-        fields["quantity_kg"] = qty_res["quantity_kg"]
-    elif qty_res["needs_unit_weight"]:
-        state["step"] = "ask_missing_unit_weight_kg"
-        return (
-            f"Quantity is {fields['quantity_pieces']} pieces, but unit weight per piece "
-            "is missing (not guessed). Enter weight of 1 piece in kg (e.g. 0.5):"
-        )
+    # Deterministic piece x unit_weight consistency check and derivation
+    if not state.get("quantity_discrepancy_resolved"):
+        qty_res = resolve_quantity_kg(fields)
+        if qty_res.get("has_discrepancy"):
+            state["step"] = "resolve_quantity_discrepancy"
+            state["quantity_discrepancy"] = qty_res
+            explicit_disp = quantize_money(qty_res["explicit_quantity_kg"])
+            derived_disp = quantize_money(qty_res["derived_quantity_kg"])
+            return (
+                "QUANTITY DISCREPANCY DETECTED (> 1% difference)\n\n"
+                f"- Explicit quantity: {explicit_disp} kg\n"
+                f"- Derived from pieces ({fields['quantity_pieces']} x {fields['unit_weight_kg']} kg): "
+                f"{derived_disp} kg\n"
+                f"- Difference: {qty_res['difference_pct']}%\n\n"
+                "Calculation is paused until you confirm which quantity in kg is correct:\n"
+                f"- Reply EXPLICIT to use {explicit_disp} kg\n"
+                f"- Reply DERIVED to use {derived_disp} kg\n"
+                "- Or enter an exact quantity in kg (e.g. 75)\n"
+                "Use /cancelnewquote to cancel."
+            )
+        if qty_res["derived"]:
+            fields["quantity_kg"] = qty_res["quantity_kg"]
+        elif qty_res["needs_unit_weight"]:
+            state["step"] = "ask_missing_unit_weight_kg"
+            return (
+                f"Quantity is {fields['quantity_pieces']} pieces, but unit weight per piece "
+                "is missing (not guessed). Enter weight of 1 piece in kg (e.g. 0.5):"
+            )
 
     missing_req = [
         key for key in ("material", "quantity_kg", "hours_estimate")
@@ -2569,12 +2588,38 @@ async def _handle_newquote_text(update, context, message_text):
         elif "=" in message_text:
             try:
                 reply = _apply_field_edit(state["fields"], message_text)
+                state.pop("quantity_discrepancy_resolved", None)
+                state.pop("quantity_discrepancy", None)
             except ValueError as error:
                 reply = f"Invalid field value: {error}"
         else:
             reply = (
                 "Reply CONFIRM to proceed, edit a field like 'hours=8' or 'quantity=100', "
                 "or /cancelnewquote to cancel."
+            )
+
+    elif step == "resolve_quantity_discrepancy":
+        disc = state.get("quantity_discrepancy") or {}
+        upper = message_text.upper()
+        try:
+            if upper == "EXPLICIT" and disc.get("explicit_quantity_kg") is not None:
+                chosen = disc["explicit_quantity_kg"]
+            elif upper == "DERIVED" and disc.get("derived_quantity_kg") is not None:
+                chosen = disc["derived_quantity_kg"]
+            else:
+                chosen = to_decimal(message_text, "quantity_kg", allow_zero=False)
+            state["fields"]["quantity_kg"] = chosen
+            state["quantity_discrepancy_resolved"] = True
+            state.pop("quantity_discrepancy", None)
+            reply = _prompt_next_after_fields(context, state)
+        except ValueError:
+            explicit_disp = quantize_money(disc["explicit_quantity_kg"])
+            derived_disp = quantize_money(disc["derived_quantity_kg"])
+            reply = (
+                "Discrepancy not yet resolved. Please choose:\n"
+                f"- EXPLICIT ({explicit_disp} kg)\n"
+                f"- DERIVED ({derived_disp} kg)\n"
+                "- Or enter a positive quantity in kg."
             )
 
     elif step in (

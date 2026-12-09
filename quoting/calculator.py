@@ -91,19 +91,51 @@ def derive_quantity_kg_from_pieces(quantity_pieces, unit_weight_kg):
     return pieces_dec * unit_weight_dec
 
 
-def resolve_quantity_kg(fields):
-    """Resolve total quantity_kg without overwriting an explicit kg quantity.
+def resolve_quantity_kg(fields, *, tolerance_pct=Decimal("1")):
+    """Resolve total quantity_kg and detect piece-weight discrepancies (> 1%).
 
     Rules:
-    1. If quantity_kg is explicitly supplied, preserve it without recalculating.
-    2. Else if both quantity_pieces and unit_weight_kg are present, derive pieces x unit_weight_kg.
-    3. Else if quantity_pieces is present without unit_weight_kg, signal that owner input is needed.
-    4. Otherwise quantity_kg remains None.
+    1. When quantity_kg, quantity_pieces, and unit_weight_kg are all present:
+       derived_quantity_kg = quantity_pieces * unit_weight_kg
+       difference_percentage = abs(derived - explicit) / explicit * 100
+       - If difference_percentage > 1%: block silent choice and flag discrepancy.
+       - If difference_percentage <= 1%: preserve explicit quantity_kg.
+    2. Else if quantity_kg is explicitly supplied, preserve it.
+    3. Else if both quantity_pieces and unit_weight_kg are present, derive pieces x unit_weight_kg.
+    4. Else if quantity_pieces is present without unit_weight_kg, signal that owner input is needed.
+    5. Otherwise quantity_kg remains None.
     """
 
     explicit_kg = fields.get("quantity_kg")
     pieces = fields.get("quantity_pieces")
     unit_wt = fields.get("unit_weight_kg")
+
+    if explicit_kg is not None and pieces is not None and unit_wt is not None:
+        kg_dec = to_decimal(explicit_kg, "quantity_kg", allow_zero=False)
+        derived_kg = derive_quantity_kg_from_pieces(pieces, unit_wt)
+        diff_pct_exact = (abs(derived_kg - kg_dec) / kg_dec) * HUNDRED
+        diff_pct_display = quantize_money(diff_pct_exact)
+        if diff_pct_exact > tolerance_pct:
+            return {
+                "quantity_kg": None,
+                "derived": False,
+                "needs_unit_weight": False,
+                "has_discrepancy": True,
+                "explicit_quantity_kg": kg_dec,
+                "derived_quantity_kg": derived_kg,
+                "difference_pct": diff_pct_display,
+                "difference_pct_exact": diff_pct_exact,
+            }
+        return {
+            "quantity_kg": kg_dec,
+            "derived": False,
+            "needs_unit_weight": False,
+            "has_discrepancy": False,
+            "explicit_quantity_kg": kg_dec,
+            "derived_quantity_kg": derived_kg,
+            "difference_pct": diff_pct_display,
+            "difference_pct_exact": diff_pct_exact,
+        }
 
     if explicit_kg is not None:
         kg_dec = to_decimal(explicit_kg, "quantity_kg", allow_zero=False)
@@ -115,6 +147,11 @@ def resolve_quantity_kg(fields):
             "quantity_kg": kg_dec,
             "derived": False,
             "needs_unit_weight": False,
+            "has_discrepancy": False,
+            "explicit_quantity_kg": kg_dec,
+            "derived_quantity_kg": None,
+            "difference_pct": None,
+            "difference_pct_exact": None,
         }
 
     if pieces is not None and unit_wt is not None:
@@ -123,6 +160,11 @@ def resolve_quantity_kg(fields):
             "quantity_kg": derived_kg,
             "derived": True,
             "needs_unit_weight": False,
+            "has_discrepancy": False,
+            "explicit_quantity_kg": None,
+            "derived_quantity_kg": derived_kg,
+            "difference_pct": None,
+            "difference_pct_exact": None,
         }
 
     if pieces is not None:
@@ -131,12 +173,22 @@ def resolve_quantity_kg(fields):
             "quantity_kg": None,
             "derived": False,
             "needs_unit_weight": True,
+            "has_discrepancy": False,
+            "explicit_quantity_kg": None,
+            "derived_quantity_kg": None,
+            "difference_pct": None,
+            "difference_pct_exact": None,
         }
 
     return {
         "quantity_kg": None,
         "derived": False,
         "needs_unit_weight": False,
+        "has_discrepancy": False,
+        "explicit_quantity_kg": None,
+        "derived_quantity_kg": None,
+        "difference_pct": None,
+        "difference_pct_exact": None,
     }
 
 
