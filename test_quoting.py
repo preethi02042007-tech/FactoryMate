@@ -1,11 +1,14 @@
 """Unit and integration tests for FactoryMate Task 1 quoting system."""
 
+import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
 import shutil
 import sqlite3
+from types import SimpleNamespace
 import pytest
 
+import bot
 import database
 from quotation_service import save_quotation
 from supplier_service import register_supplier
@@ -645,3 +648,265 @@ def test_extractor_falls_back_to_manual_on_repeated_malformed_or_schema_errors()
             "hours_estimate": 4,
             "deadline": None,
         })
+
+
+class _FakeMessage:
+    def __init__(self, chat_id, text="", message_id=101, voice_bytes=b""):
+        self.chat_id = chat_id
+        self.text = text
+        self.message_id = message_id
+        self.replies = []
+        self._voice_bytes = voice_bytes
+
+    async def reply_text(self, text):
+        self.replies.append(text)
+
+    @property
+    def voice(self):
+        parent = self
+
+        class _Voice:
+            async def get_file(self):
+                class _File:
+                    async def download_to_drive(self, path):
+                        with open(path, "wb") as f:
+                            f.write(parent._voice_bytes)
+
+                return _File()
+
+        return _Voice()
+
+
+def _make_update(chat_id, text="", message_id=101, voice_bytes=b""):
+    msg = _FakeMessage(chat_id, text=text, message_id=message_id, voice_bytes=voice_bytes)
+    return SimpleNamespace(
+        message=msg,
+        effective_chat=SimpleNamespace(id=chat_id),
+    ), msg
+
+
+def _make_context(args=None):
+    return SimpleNamespace(args=args or [], user_data={})
+
+
+def test_telegram_settings_and_setmargin_commands_and_auth(tmp_path, monkeypatch):
+    """Owner can view/update settings via /settings and /setmargin; non-owner is blocked."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+
+    async def run():
+        ctx = _make_context()
+        upd_non, msg_non = _make_update(555555)
+        await bot.settings_command(upd_non, ctx)
+        assert "Unauthorized" in msg_non.replies[-1]
+
+        upd_own, msg_own = _make_update(999001)
+        await bot.settings_command(upd_own, ctx)
+        assert "margin % = (Price - Cost) / Price x 100" in msg_own.replies[-1]
+
+        ctx_set = _make_context(["target=20", "min=15", "hourly=200", "power=50", "waste=0", "rework=0"])
+        upd_set, msg_set = _make_update(999001)
+        await bot.setmargin_command(upd_set, ctx_set)
+        assert "Target margin: 20.00%" in msg_set.replies[-1]
+        assert "Minimum margin guardrail: 15.00%" in msg_set.replies[-1]
+
+        # Reject invalid margin >= 100
+        ctx_bad = _make_context(["100", "15"])
+        upd_bad, msg_bad = _make_update(999001)
+        await bot.setmargin_command(upd_bad, ctx_bad)
+        assert "Could not update settings" in msg_bad.replies[-1]
+
+    asyncio.run(run())
+
+
+def test_telegram_newquote_missing_hours_landed_rate_guardrail_and_override(tmp_path, monkeypatch):
+    """Full /newquote Telegram flow: missing null field asked, landed rate used, guardrail blocks & overrides."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+    update_owner_settings(
+        999001,
+        hourly_rate="250",
+        power_cost_per_hour="50",
+        default_waste_pct="0",
+        default_rework_pct="0",
+        target_margin_pct="25",
+        min_margin_pct="15",
+    )
+
+    # Register a genuine supplier quotation for landed cost lookup
+    sup_id = register_supplier(
+        supplier_name="Ravi Metals",
+        company_name="Ravi Steel Works",
+        telegram_chat_id=444001,
+        owner_telegram_id=999001,
+    )
+    save_quotation(
+        supplier="Ravi Steel Works",
+        material="Mild Steel Sheet",
+        quantity_kg=100,
+        price_per_kg=70,
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+        original_message="Mild Steel Sheet 100kg Rs 70/kg GST included free transport",
+        supplier_id=sup_id,
+        chat_id=444001,
+        telegram_chat_id=444001,
+    )
+
+    # Mock Gemini extractor to return hours_estimate=null (never guessed!)
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "Mild Steel Sheet", "quantity_kg": 100, '
+            '"size_or_specs": null, "hours_estimate": null, "deadline": "2026-12-20"}'
+        ),
+    )
+
+    async def run():
+        ctx = _make_context(["100 kg Mild Steel Sheet due 2026-12-20"])
+        upd, msg = _make_update(999001)
+        await bot.newquote_command(upd, ctx)
+        assert "EXTRACTED JOB DETAILS" in msg.replies[-1]
+        assert "Missing (null" in msg.replies[-1]
+
+        # Owner confirms -> bot asks for missing hours_estimate instead of guessing
+        upd2, msg2 = _make_update(999001, text="CONFIRM")
+        await bot.on_text(upd2, ctx)
+        assert "hours" in msg2.replies[-1].lower()
+
+        # Owner enters 10 hours -> updated confirmation shown
+        upd3, msg3 = _make_update(999001, text="10")
+        await bot.on_text(upd3, ctx)
+        assert "Estimated Hours: 10" in msg3.replies[-1]
+
+        # Owner confirms -> landed material lookup shows Ravi Steel Works Rs 70.00/kg
+        upd4, msg4 = _make_update(999001, text="CONFIRM")
+        await bot.on_text(upd4, ctx)
+        assert "Ravi Steel Works" in msg4.replies[-1]
+        assert "70.00/kg" in msg4.replies[-1]
+
+        # Owner chooses USE -> adders prompt
+        upd5, msg5 = _make_update(999001, text="USE")
+        await bot.on_text(upd5, ctx)
+        assert "packing, transport, and overhead" in msg5.replies[-1].lower()
+
+        # Owner enters 0 adders -> Cost = 100*70 + 10*(250+50) = 7000 + 3000 = 10,000
+        # Target 25% -> Suggested = 10000 / 0.75 = 13333.33; Min 15% -> Min safe = 10000 / 0.85 = 11764.71
+        upd6, msg6 = _make_update(999001, text="skip")
+        await bot.on_text(upd6, ctx)
+        assert "TOTAL COST PRICE: Rs 10,000.00" in msg6.replies[-1]
+        assert "13,333.33" in msg6.replies[-1]
+        assert "11,764.71" in msg6.replies[-1]
+        quote_id = ctx.user_data["newquote_state"]["quote_id"]
+
+        # Propose 11000 -> below 15% min margin (11,764.71) -> BLOCKED!
+        upd7, msg7 = _make_update(999001, text="11000")
+        await bot.on_text(upd7, ctx)
+        assert "BLOCKED (BELOW MINIMUM MARGIN)" in msg7.replies[-1]
+        assert f"/override {quote_id}" in msg7.replies[-1]
+
+        # Explicit owner override with reason
+        ctx_ov = _make_context([str(quote_id), "Key", "customer", "retention"])
+        ctx_ov.user_data = ctx.user_data
+        upd_ov, msg_ov = _make_update(999001)
+        await bot.override_quote_command(upd_ov, ctx_ov)
+        assert f"OVERRIDE RECORDED & QUOTE #{quote_id} APPROVED" in msg_ov.replies[-1]
+        assert "BELOW_MIN_MARGIN" in msg_ov.replies[-1]
+
+        logs = get_quote_overrides(quote_id)
+        assert len(logs) == 1
+        assert logs[0]["reason"] == "Key customer retention"
+
+    asyncio.run(run())
+
+
+def test_telegram_newquote_below_cost_requires_confirm_loss(tmp_path, monkeypatch):
+    """Below-cost price hard blocks and rejects plain /override until CONFIRM LOSS is typed."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+    update_owner_settings(
+        999001,
+        hourly_rate="200",
+        power_cost_per_hour="0",
+        default_waste_pct="0",
+        default_rework_pct="0",
+        target_margin_pct="20",
+        min_margin_pct="10",
+    )
+
+    quote = create_customer_quote(
+        999001,
+        material="Copper Busbar",
+        quantity_kg="10",
+        hours_estimate="5",
+        material_rate_per_kg="500",
+        # Cost = 10*500 + 5*200 = 6,000
+    )
+
+    async def run():
+        ctx = _make_context()
+        ctx.user_data["newquote_state"] = {
+            "step": "awaiting_proposed_price",
+            "quote_id": quote["id"],
+        }
+        # Propose 5000 -> lose 1000!
+        upd1, msg1 = _make_update(999001, text="5000")
+        await bot.on_text(upd1, ctx)
+        assert "you lose Rs 1,000.00" in msg1.replies[-1]
+        assert "CONFIRM LOSS" in msg1.replies[-1]
+
+        # Plain override must be rejected
+        ctx_plain = _make_context([str(quote["id"]), "urgent", "buyer"])
+        ctx_plain.user_data = ctx.user_data
+        upd2, msg2 = _make_update(999001)
+        await bot.override_quote_command(upd2, ctx_plain)
+        assert "LOSS WARNING" in msg2.replies[-1]
+        assert get_quote_overrides(quote["id"]) == []
+
+        # Stronger CONFIRM LOSS override succeeds
+        ctx_loss = _make_context([str(quote["id"]), "CONFIRM", "LOSS", "Clearance", "batch"])
+        ctx_loss.user_data = ctx.user_data
+        upd3, msg3 = _make_update(999001)
+        await bot.override_quote_command(upd3, ctx_loss)
+        assert "BELOW_COST_CONFIRMED" in msg3.replies[-1]
+        logs = get_quote_overrides(quote["id"])
+        assert len(logs) == 1
+        assert logs[0]["override_type"] == "BELOW_COST_CONFIRMED"
+        assert logs[0]["reason"] == "Clearance batch"
+
+    asyncio.run(run())
+
+
+def test_telegram_newquote_voice_flow_confirms_before_calculation(tmp_path, monkeypatch):
+    """Owner sending voice note during /newquote sees extracted fields before any math runs."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        bot,
+        "transcribe_voice_gemini",
+        lambda path: "Make 50 kg Aluminium 6061 brackets, 4 hours work, deliver next week",
+    )
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "Aluminium 6061", "quantity_kg": 50, '
+            '"size_or_specs": "brackets", "hours_estimate": 4, "deadline": "next week"}'
+        ),
+    )
+
+    async def run():
+        ctx = _make_context()
+        upd_start, _ = _make_update(999001, message_id=701)
+        await bot.newquote_command(upd_start, ctx)
+        assert ctx.user_data["newquote_state"]["step"] == "awaiting_description"
+
+        upd_voice, msg_voice = _make_update(999001, message_id=702, voice_bytes=b"FAKEOGG")
+        await bot.on_voice(upd_voice, ctx)
+        assert "VOICE TRANSCRIPTION" in msg_voice.replies[-1]
+        assert "EXTRACTED JOB DETAILS" in msg_voice.replies[-1]
+        assert "Aluminium 6061" in msg_voice.replies[-1]
+        assert ctx.user_data["newquote_state"]["step"] == "confirm_extracted"
+
+    asyncio.run(run())

@@ -6,6 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
@@ -17,30 +18,82 @@ from telegram.ext import (
 )
 
 from database import initialize_database
-from supplier_service import get_supplier_by_telegram_id
+from supplier_service import (
+    get_all_suppliers,
+    get_supplier_by_telegram_id,
+    register_supplier,
+    link_telegram_account,
+    validate_supplier_registration,
+    validate_telegram_link,
+    mask_telegram_id,
+    is_sample_supplier,
+)
 from quotation_service import (
     save_quotation as save_quotation_service,
     complete_quotation as complete_quotation_service,
+    update_incomplete_quotation_details,
+    resolve_rfq_for_quotation,
     get_quotation_by_id
 )
 from message_service import save_message
 from quote_parser import extract_quote
+from cost_service import get_supplier_cost_comparison
+from price_history import get_price_memory_summary, get_quotation_price_alert
+from rfq_service import (
+    create_rfq_draft,
+    get_eligible_rfq_recipients,
+    format_rfq_preview,
+    send_rfq,
+    retry_failed_rfq_deliveries,
+    cancel_rfq_draft,
+    get_recent_rfqs,
+    get_rfq_by_id,
+)
+from approval_service import (
+    get_owner_telegram_id,
+    is_owner_telegram_id,
+    create_purchase_proposal,
+    get_pending_decisions,
+    get_recent_decisions,
+    record_owner_decision,
+)
+from quoting.calculator import format_inr, to_decimal
+from quoting.extractor import (
+    extract_job_details,
+    format_extracted_job_confirmation,
+)
+from quoting.settings import (
+    BelowCostOverrideError,
+    approve_customer_quote,
+    create_customer_quote,
+    evaluate_quote_proposed_price,
+    format_settings_message,
+    get_customer_quote,
+    get_owner_settings,
+    lookup_latest_landed_material_rate,
+    override_customer_quote,
+    reject_customer_quote,
+    update_owner_settings,
+)
 
 
 # CONFIGURATION
 
+load_dotenv()
+
 logging.basicConfig(level=logging.INFO)
 
-TOKEN = os.environ.get("TELEGRAM_TOKEN")
 
-if not TOKEN:
-    raise ValueError(
-        "TELEGRAM_TOKEN is not set. Please configure it first."
-    )
+def get_telegram_token():
+    token = os.environ.get("TELEGRAM_TOKEN")
+    if not token:
+        raise ValueError(
+            "TELEGRAM_TOKEN is not set. Please configure it first."
+        )
+    return token
+
 
 os.makedirs("media", exist_ok=True)
-
-initialize_database()
 
 
 # LOCAL WHISPER CONFIGURATION
@@ -97,6 +150,12 @@ def save_quotation(chat_id, supplier, quote, original_message):
         supplier_id = None
         supplier_name = "Unregistered Telegram account"
 
+    rfq_id = resolve_rfq_for_quotation(
+        supplier_id=supplier_id,
+        material=quote.get("material"),
+        message_text=original_message,
+    )
+
     return save_quotation_service(
         supplier=supplier_name,
         material=quote["material"],
@@ -109,7 +168,8 @@ def save_quotation(chat_id, supplier, quote, original_message):
         supplier_id=supplier_id,
         chat_id=chat_id,
         telegram_chat_id=chat_id,
-        transport_status=quote.get("transport_status")
+        transport_status=quote.get("transport_status"),
+        rfq_id=rfq_id,
     )
 
 
@@ -175,13 +235,33 @@ async def my_id(update, context):
     )
 
 
+def _init_completion_state(context, quotation, auto=False):
+    """Initialize or refresh follow-up completion state from a saved quotation."""
+
+    gst_val = quotation.get("gst")
+    context.user_data["completion_quote_id"] = quotation["id"]
+    context.user_data["completion_auto"] = auto
+    context.user_data["completion_details"] = {
+        "gst": gst_val if gst_val in ("Included", "Extra") else None,
+        "gst_rate": quotation.get("gst_rate"),
+        "transport": quotation.get("transport"),
+    }
+
+
+def _clear_completion_state(context):
+    """Clear active follow-up completion state without disturbing RFQ state."""
+
+    context.user_data.pop("completion_quote_id", None)
+    context.user_data.pop("completion_details", None)
+    context.user_data.pop("completion_auto", None)
+
+
 # CANCEL PENDING QUOTATION
 
 async def cancel_quote(update, context):
 
     context.user_data.pop("pending_quote", None)
-    context.user_data.pop("completion_quote_id", None)
-    context.user_data.pop("completion_details", None)
+    _clear_completion_state(context)
 
     reply = (
         "Your pending quotation has been cancelled.\n\n"
@@ -208,17 +288,21 @@ def parse_completion_message(message_text):
         "transport": None
     }
 
-    gst_match = re.search(
-        r"\bgst\s*[:=-]?\s*(included|incl|extra|additional|excluded)\b",
-        message_text,
-        re.IGNORECASE
-    )
+    included_patterns = [
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?(?:included|incl)\b",
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:included|incl)\b",
+        r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:included|incl)\b",
+    ]
+    extra_patterns = [
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+        r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+    ]
 
-    if gst_match:
-        value = gst_match.group(1).lower()
-        result["gst"] = (
-            "Included" if value in ("included", "incl") else "Extra"
-        )
+    if any(re.search(p, message_text, re.IGNORECASE) for p in included_patterns):
+        result["gst"] = "Included"
+    elif any(re.search(p, message_text, re.IGNORECASE) for p in extra_patterns):
+        result["gst"] = "Extra"
 
     rate_match = re.search(
         r"\bgst\b[^\n]{0,35}?(\d+(?:\.\d+)?)\s*%",
@@ -233,11 +317,18 @@ def parse_completion_message(message_text):
             re.IGNORECASE
         )
 
+    if not rate_match:
+        rate_match = re.search(
+            r"(?<!\d)(\d+(?:\.\d+)?)\s*%",
+            message_text,
+            re.IGNORECASE
+        )
+
     if rate_match:
         result["gst_rate"] = float(rate_match.group(1))
 
     free_match = re.search(
-        r"\btransport\s*[:=-]?\s*(free|included|no\s*charge|nil)\b",
+        r"\btransport(?:\s+charges?)?\s*[:=-]?\s*(?:is\s*)?(?:free|included|no\s*charge|nil)\b",
         message_text,
         re.IGNORECASE
     )
@@ -246,7 +337,7 @@ def parse_completion_message(message_text):
         result["transport"] = 0.0
     else:
         transport_match = re.search(
-            r"\btransport\s*[:=-]?\s*(\d+(?:\.\d+)?)",
+            r"\btransport(?:\s+charges?)?\s*[:=-]?\s*(?:is\s*)?(?:₹|rs\.?|rupees?)?\s*(\d+(?:\.\d+)?)\b",
             message_text,
             re.IGNORECASE
         )
@@ -263,7 +354,7 @@ async def complete_quote_command(update, context):
 
     if not context.args:
         await update.message.reply_text(
-            "Please provide a quotation ID.\\n\\n"
+            "Please provide a quotation ID.\n\n"
             "Example: /completequote 10"
         )
         return
@@ -296,29 +387,85 @@ async def complete_quote_command(update, context):
 
     if quotation["status"] != "INCOMPLETE":
         await update.message.reply_text(
-            "This quotation is not marked INCOMPLETE.\\n"
+            "This quotation is not marked INCOMPLETE.\n"
             "Only incomplete quotations can be completed."
         )
         return
 
-    context.user_data["completion_quote_id"] = quotation_id
-    context.user_data["completion_details"] = {
-        "gst": None,
-        "gst_rate": None,
-        "transport": None
-    }
+    _init_completion_state(context, quotation, auto=False)
+    details = context.user_data["completion_details"]
+
+    missing = []
+    if details.get("gst") is None:
+        missing.append("GST status (Included or Extra)")
+    elif details["gst"] == "Extra" and details.get("gst_rate") is None:
+        missing.append("GST percentage, for example 18%")
+    if details.get("transport") is None:
+        missing.append("Transport amount (enter 0 if free)")
+
+    missing_lines = "\n".join("- " + item for item in missing)
 
     await update.message.reply_text(
-        "COMPLETING QUOTATION " + str(quotation_id) + "\\n\\n"
-        + "Material: " + str(quotation["material"]) + "\\n"
-        + "Quantity: " + str(quotation["quantity_kg"]) + " kg\\n"
-        + "Price: " + str(quotation["price_per_kg"]) + "/kg\\n\\n"
-        + "Please send GST status and transport amount in one message.\\n\\n"
-        + "Example 1: GST: Extra 18%, Transport: 1200\\n"
-        + "Example 2: GST: Included, Transport: 0\\n\\n"
-        + "Enter 0 if transport is free.\\n"
+        "COMPLETING QUOTATION " + str(quotation_id) + "\n\n"
+        + "Material: " + str(quotation["material"]) + "\n"
+        + "Quantity: " + str(quotation["quantity_kg"]) + " kg\n"
+        + "Price: ₹" + str(quotation["price_per_kg"]) + "/kg\n"
+        + "GST: " + str(quotation.get("gst")) + "\n"
+        + "GST rate: " + str(quotation.get("gst_rate")) + "\n"
+        + "Transport: " + str(quotation.get("transport")) + "\n\n"
+        + "STILL REQUIRED:\n"
+        + missing_lines + "\n\n"
+        + "Example: GST is extra, or Transport 1200\n"
         + "Use /cancelquote to stop."
     )
+
+
+async def _finalize_rfq_send(update, context, rfq_id):
+    """Send an explicitly confirmed RFQ and reply with delivery results."""
+
+    chat_id = update.effective_chat.id
+
+    async def _send_telegram(target_chat_id, text):
+        await context.bot.send_message(chat_id=target_chat_id, text=text)
+
+    try:
+        result = await send_rfq(rfq_id, chat_id, _send_telegram)
+    except (ValueError, PermissionError) as error:
+        reply = f"COULD NOT SEND RFQ\n\n{error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    context.user_data.pop("pending_rfq_id", None)
+
+    sent = result["sent"]
+    failed = result["failed"]
+    excluded = result["excluded"]
+
+    lines = [f"RFQ #{rfq_id} DELIVERY RESULT (Status: {result['status']})", ""]
+    lines.append(f"Sent: {len(sent)}")
+    for item in sent:
+        lines.append(f"- {item['supplier_name']}: SENT")
+
+    if failed:
+        lines.append("")
+        lines.append(f"Failed: {len(failed)}")
+        for item in failed:
+            lines.append(f"- {item['supplier_name']}: FAILED ({item['error']})")
+
+    if excluded:
+        lines.append("")
+        lines.append(f"Excluded ({len(excluded)}):")
+        for item in excluded:
+            lines.append(f"- {item['supplier_name']}: {item['reason']}")
+
+    if not sent and not failed:
+        lines.append("")
+        lines.append("No messages were sent because no eligible non-owner registered supplier has a Telegram chat ID.")
+
+    reply = "\n".join(lines)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
 
 
 # HANDLE TEXT MESSAGES
@@ -331,69 +478,279 @@ async def on_text(update, context):
 
     save(chat_id, "in", "text", message_text)
 
+    # Handle active /newquote customer quoting flow (owner only).
+    if is_owner_telegram_id(chat_id) and context.user_data.get("newquote_state") is not None:
+        handled = await _handle_newquote_text(update, context, message_text)
+        if handled:
+            return
+
+    # Handle explicit confirmation/cancellation of a previewed RFQ draft.
+    pending_rfq_id = context.user_data.get("pending_rfq_id")
+    if pending_rfq_id is not None and is_owner_telegram_id(chat_id):
+        upper_text = message_text.upper()
+        if upper_text == "CONFIRM":
+            await _finalize_rfq_send(update, context, pending_rfq_id)
+            return
+        if upper_text == "CANCEL":
+            try:
+                cancel_rfq_draft(pending_rfq_id, chat_id)
+                reply = f"RFQ draft #{pending_rfq_id} cancelled."
+            except (ValueError, PermissionError) as error:
+                reply = f"Could not cancel RFQ: {error}"
+            context.user_data.pop("pending_rfq_id", None)
+            await m.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+
+    # Handle interactive RFQ creation wizard for the owner.
+    rfq_draft = context.user_data.get("rfq_draft")
+    if rfq_draft is not None and is_owner_telegram_id(chat_id):
+        step = rfq_draft.get("step")
+        if step == "material":
+            rfq_draft["material"] = message_text
+            rfq_draft["step"] = "quantity"
+            reply = "Enter quantity (for example: 200 kg):"
+        elif step == "quantity":
+            rfq_draft["quantity"] = message_text
+            rfq_draft["step"] = "specifications"
+            reply = "Enter specifications (or type 'Standard' if none):"
+        elif step == "specifications":
+            rfq_draft["specifications"] = message_text
+            rfq_draft["step"] = "required_by_date"
+            reply = "Enter required-by date (for example: 2026-12-15):"
+        elif step == "required_by_date":
+            rfq_draft["required_by_date"] = message_text
+            context.user_data.pop("rfq_draft", None)
+            try:
+                rfq = create_rfq_draft(
+                    owner_telegram_id=chat_id,
+                    material=rfq_draft["material"],
+                    quantity=rfq_draft["quantity"],
+                    specifications=rfq_draft["specifications"],
+                    required_by_date=rfq_draft["required_by_date"],
+                )
+                recipients = get_eligible_rfq_recipients(chat_id)
+                context.user_data["pending_rfq_id"] = rfq["id"]
+                reply = format_rfq_preview(rfq, recipients)
+            except ValueError as error:
+                reply = f"Could not create RFQ draft: {error}"
+        else:
+            context.user_data.pop("rfq_draft", None)
+            reply = "RFQ draft reset. Use /rfq to start again."
+
+        await m.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    # Handle explicit confirmation/cancellation of pending supplier registration or linking.
+    pending_sup_reg = context.user_data.get("pending_supplier_registration")
+    if pending_sup_reg is not None and is_owner_telegram_id(chat_id):
+        upper_text = message_text.upper()
+        if upper_text == "CONFIRM":
+            await _finalize_supplier_registration(update, context)
+            return
+        if upper_text == "CANCEL":
+            context.user_data.pop("pending_supplier_registration", None)
+            reply = "Supplier registration cancelled. No database changes were made."
+            await m.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+
+    pending_sup_link = context.user_data.get("pending_supplier_link")
+    if pending_sup_link is not None and is_owner_telegram_id(chat_id):
+        upper_text = message_text.upper()
+        if upper_text == "CONFIRM":
+            await _finalize_supplier_link(update, context)
+            return
+        if upper_text == "CANCEL":
+            context.user_data.pop("pending_supplier_link", None)
+            reply = "Supplier Telegram linking cancelled. No database changes were made."
+            await m.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+
+    # Handle interactive supplier registration wizard for the owner.
+    sup_reg_draft = context.user_data.get("supplier_reg_draft")
+    if sup_reg_draft is not None and is_owner_telegram_id(chat_id):
+        step = sup_reg_draft.get("step")
+        if step == "supplier_name":
+            sup_reg_draft["supplier_name"] = message_text
+            sup_reg_draft["step"] = "company_name"
+            reply = "Enter company name (or type 'skip'):"
+        elif step == "company_name":
+            sup_reg_draft["company_name"] = None if message_text.lower() in ("skip", "-", "none") else message_text
+            sup_reg_draft["step"] = "phone_number"
+            reply = "Enter Indian mobile number (e.g. +9198XXXXXXXX, or type 'skip'):"
+        elif step == "phone_number":
+            sup_reg_draft["phone_number"] = None if message_text.lower() in ("skip", "-", "none") else message_text
+            sup_reg_draft["step"] = "telegram_chat_id"
+            reply = "Enter supplier's numeric Telegram ID (or type 'skip' to link later):"
+        elif step == "telegram_chat_id":
+            tg_val = None if message_text.lower() in ("skip", "-", "none") else message_text
+            context.user_data.pop("supplier_reg_draft", None)
+            reply = _prepare_supplier_registration_preview(
+                context=context,
+                owner_chat_id=chat_id,
+                supplier_name=sup_reg_draft.get("supplier_name"),
+                company_name=sup_reg_draft.get("company_name"),
+                phone_number=sup_reg_draft.get("phone_number"),
+                telegram_chat_id=tg_val,
+            )
+        else:
+            context.user_data.pop("supplier_reg_draft", None)
+            reply = "Supplier registration draft reset. Use /registersupplier to start again."
+
+        await m.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    # Handle interactive supplier linking wizard for the owner.
+    sup_link_draft = context.user_data.get("supplier_link_draft")
+    if sup_link_draft is not None and is_owner_telegram_id(chat_id):
+        step = sup_link_draft.get("step")
+        if step == "supplier_id":
+            try:
+                sup_id = int(message_text)
+                if sup_id <= 0:
+                    raise ValueError
+            except ValueError:
+                await m.reply_text("Invalid supplier ID. Please enter a positive integer or /cancelsupplier.")
+                return
+            sup_link_draft["supplier_id"] = sup_id
+            sup_link_draft["step"] = "telegram_chat_id"
+            reply = "Enter the supplier's numeric Telegram ID (from /myid):"
+        elif step == "telegram_chat_id":
+            sup_id = sup_link_draft.get("supplier_id")
+            context.user_data.pop("supplier_link_draft", None)
+            reply = _prepare_supplier_link_preview(
+                context=context,
+                owner_chat_id=chat_id,
+                supplier_id=sup_id,
+                telegram_chat_id=message_text,
+            )
+        else:
+            context.user_data.pop("supplier_link_draft", None)
+            reply = "Supplier linking draft reset. Use /linksupplier to start again."
+
+        await m.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
     # Handle an existing quotation completion before normal quote parsing.
     completion_id = context.user_data.get("completion_quote_id")
 
     if completion_id is not None:
-        details = context.user_data["completion_details"]
+        # If follow-up mode was auto-started and the user sends a complete new quote
+        # (material + quantity + price), exit follow-up mode and parse as a new quote.
+        if context.user_data.get("completion_auto"):
+            probe_quote = extract_quote("Supplier", message_text)
+            if (
+                probe_quote.get("material") is not None
+                and probe_quote.get("quantity_kg") is not None
+                and probe_quote.get("price_per_kg") is not None
+            ):
+                _clear_completion_state(context)
+                completion_id = None
+
+    if completion_id is not None:
+        details = context.user_data.get("completion_details") or {}
         parsed = parse_completion_message(message_text)
 
-        for field in ("gst", "gst_rate", "transport"):
-            if parsed.get(field) is not None:
-                details[field] = parsed[field]
+        has_parsed_update = any(
+            parsed.get(field) is not None
+            for field in ("gst", "gst_rate", "transport")
+        )
+
+        if has_parsed_update:
+            try:
+                updated = update_incomplete_quotation_details(
+                    completion_id,
+                    chat_id,
+                    gst=parsed.get("gst"),
+                    gst_rate=parsed.get("gst_rate"),
+                    transport=parsed.get("transport"),
+                )
+            except (ValueError, PermissionError) as error:
+                _clear_completion_state(context)
+                reply = "COULD NOT COMPLETE QUOTATION\n\n" + str(error)
+                await m.reply_text(reply)
+                save(chat_id, "out", "text", reply)
+                return
+
+            if updated["status"] != "COMPLETE":
+                _init_completion_state(
+                    context,
+                    updated,
+                    auto=context.user_data.get("completion_auto", False),
+                )
+                remaining = json.loads(updated.get("missing_fields") or "[]")
+                remaining_lines = "\n- ".join(remaining) if remaining else "Remaining required details"
+                reply = (
+                    "QUOTATION UPDATED (STILL INCOMPLETE)\n\n"
+                    + "Quotation ID: " + str(updated["id"]) + "\n"
+                    + "Material: " + str(updated["material"]) + "\n"
+                    + "Quantity: " + str(updated["quantity_kg"]) + " kg\n"
+                    + "Price: ₹" + str(updated["price_per_kg"]) + "/kg\n"
+                    + "GST: " + str(updated["gst"]) + "\n"
+                    + "GST rate: " + str(updated["gst_rate"]) + "\n"
+                    + "Transport: " + str(updated["transport"]) + "\n\n"
+                    + "STILL REQUIRED:\n- "
+                    + remaining_lines
+                    + "\n\nPlease reply with the remaining details or use /cancelquote to stop."
+                )
+                await m.reply_text(reply)
+                save(chat_id, "out", "text", reply)
+                return
+
+            _clear_completion_state(context)
+
+            reply = (
+                "QUOTATION COMPLETED SUCCESSFULLY\n\n"
+                + "Quotation ID: " + str(updated["id"]) + "\n"
+                + "Material: " + str(updated["material"]) + "\n"
+                + "Quantity: " + str(updated["quantity_kg"]) + " kg\n"
+                + "Price: ₹" + str(updated["price_per_kg"]) + "/kg\n"
+                + "GST: " + str(updated["gst"]) + "\n"
+                + "GST rate: " + str(updated["gst_rate"]) + "\n"
+                + "Transport: ₹" + str(updated["transport"]) + "\n"
+                + "Status: " + str(updated["status"]) + "\n\n"
+                + "The existing quotation was updated. No duplicate was created."
+            )
+
+            price_alert = get_quotation_price_alert(updated["id"])
+            if price_alert and price_alert.get("alert_triggered"):
+                if is_owner_telegram_id(chat_id):
+                    reply += "\n\n" + price_alert["alert_message"]
+                else:
+                    owner_id = get_owner_telegram_id()
+                    if owner_id is not None:
+                        try:
+                            await context.bot.send_message(
+                                chat_id=owner_id,
+                                text=price_alert["alert_message"]
+                            )
+                        except Exception:
+                            logging.exception("Failed to send owner price alert.")
+
+            await m.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
 
         missing = []
-
         if details.get("gst") is None:
             missing.append("GST status: Included or Extra")
-
         elif details["gst"] == "Extra" and details.get("gst_rate") is None:
             missing.append("GST percentage, for example 18%")
-
         if details.get("transport") is None:
             missing.append("Transport amount (enter 0 if free)")
 
-        if missing:
-            reply = (
-                "QUOTATION COMPLETION IN PROGRESS\\n\\n"
-                "Please provide the remaining details:\\n- "
-                + "\\n- ".join(missing)
-                + "\\n\\nExample: GST: Extra 18%, Transport: 1200"
-            )
-            await m.reply_text(reply)
-            save(chat_id, "out", "text", reply)
-            return
-
-        try:
-            updated = complete_quotation_service(
-                completion_id,
-                chat_id,
-                details["gst"],
-                details.get("gst_rate"),
-                details["transport"]
-            )
-        except (ValueError, PermissionError) as error:
-            context.user_data.pop("completion_quote_id", None)
-            context.user_data.pop("completion_details", None)
-            reply = "COULD NOT COMPLETE QUOTATION\\n\\n" + str(error)
-            await m.reply_text(reply)
-            save(chat_id, "out", "text", reply)
-            return
-
-        context.user_data.pop("completion_quote_id", None)
-        context.user_data.pop("completion_details", None)
-
         reply = (
-            "QUOTATION COMPLETED SUCCESSFULLY\\n\\n"
-            + "Quotation ID: " + str(updated["id"]) + "\\n"
-            + "Material: " + str(updated["material"]) + "\\n"
-            + "GST: " + str(updated["gst"]) + "\\n"
-            + "GST rate: " + str(updated["gst_rate"]) + "\\n"
-            + "Transport: " + str(updated["transport"]) + "\\n"
-            + "Status: " + str(updated["status"]) + "\\n\\n"
-            + "The existing quotation was updated. No duplicate was created."
+            "QUOTATION COMPLETION IN PROGRESS (Quotation #" + str(completion_id) + ")\n\n"
+            "Please provide the remaining details:\n- "
+            + "\n- ".join(missing or ["GST status and transport charges"])
+            + "\n\nExample: GST is extra, or Transport 1200\n"
+            + "Use /cancelquote to stop."
         )
-
         await m.reply_text(reply)
         save(chat_id, "out", "text", reply)
         return
@@ -474,12 +831,14 @@ async def on_text(update, context):
         "quantity_kg",
         "price_per_kg",
         "gst_rate",
-        "transport",
-        "transport_status"
+        "transport"
     ]:
 
         if new_quote.get(field) is not None:
             combined_quote[field] = new_quote[field]
+
+    if new_quote.get("transport_status") not in (None, "UNKNOWN"):
+        combined_quote["transport_status"] = new_quote["transport_status"]
 
     if new_quote.get("gst") != "Unknown":
         combined_quote["gst"] = new_quote["gst"]
@@ -549,9 +908,19 @@ async def on_text(update, context):
             "Your quotation is saved as unverified."
         )
 
+    saved_quotation = get_quotation_by_id(quotation_id)
+    linked_rfq_line = (
+        f"Linked RFQ: #{saved_quotation['rfq_id']}\n"
+        if saved_quotation and saved_quotation.get("rfq_id") is not None
+        else ""
+    )
+
     if missing_fields:
 
         status_message = "INCOMPLETE"
+
+        if saved_quotation:
+            _init_completion_state(context, saved_quotation, auto=True)
 
         missing_text = "\n".join(
             "- " + field
@@ -562,6 +931,7 @@ async def on_text(update, context):
             "QUOTATION SAVED AS INCOMPLETE\n\n"
             + identity_message + "\n"
             + "Quotation ID: " + str(quotation_id) + "\n"
+            + linked_rfq_line
             + "Material: " + str(combined_quote["material"]) + "\n"
             + "Quantity: " + str(combined_quote["quantity_kg"]) + " kg\n"
             + "Price: ₹" + str(combined_quote["price_per_kg"]) + "/kg\n"
@@ -571,6 +941,8 @@ async def on_text(update, context):
             + "STILL REQUIRED:\n"
             + missing_text
             + "\n\n"
+            + "Reply directly with the missing details (for example: 'GST is extra' or 'Transport 1200') "
+            + "to update Quotation #" + str(quotation_id) + ", or use /cancelquote.\n"
             + "This quotation will not appear in final supplier "
             "cost rankings until all required details are completed."
         )
@@ -578,11 +950,13 @@ async def on_text(update, context):
     else:
 
         status_message = "COMPLETE"
+        _clear_completion_state(context)
 
         reply = (
             "QUOTATION COMPLETED AND SAVED\n\n"
             + identity_message + "\n"
             + "Quotation ID: " + str(quotation_id) + "\n"
+            + linked_rfq_line
             + "Material: " + str(combined_quote["material"]) + "\n"
             + "Quantity: " + str(combined_quote["quantity_kg"]) + " kg\n"
             + "Price: ₹" + str(combined_quote["price_per_kg"]) + "/kg\n"
@@ -598,6 +972,21 @@ async def on_text(update, context):
         status_message
     )
 
+    price_alert = get_quotation_price_alert(quotation_id)
+    if price_alert and price_alert.get("alert_triggered"):
+        if is_owner_telegram_id(chat_id):
+            reply += "\n\n" + price_alert["alert_message"]
+        else:
+            owner_id = get_owner_telegram_id()
+            if owner_id is not None:
+                try:
+                    await context.bot.send_message(
+                        chat_id=owner_id,
+                        text=price_alert["alert_message"]
+                    )
+                except Exception:
+                    logging.exception("Failed to send owner price alert.")
+
     await m.reply_text(reply)
 
     save(chat_id, "out", "text", reply)
@@ -606,6 +995,9 @@ async def on_text(update, context):
 # TRANSCRIBE VOICE USING LOCAL WHISPER
 
 def transcribe_voice(audio_path, transcription_path):
+
+    if not os.path.isfile(audio_path) or os.path.getsize(audio_path) == 0:
+        raise ValueError("Audio file is empty or missing.")
 
     if not os.path.isfile(FFMPEG_PATH):
         raise FileNotFoundError(
@@ -704,6 +1096,9 @@ def get_gemini_client():
 # TRANSCRIBE VOICE USING GEMINI
 
 def transcribe_voice_gemini(audio_path):
+
+    if not os.path.isfile(audio_path) or os.path.getsize(audio_path) == 0:
+        raise ValueError("Audio file is empty or missing.")
 
     client = get_gemini_client()
 
@@ -834,6 +1229,7 @@ def display_photo_value(value):
 async def on_voice(update, context):
 
     m = update.message
+    os.makedirs("media", exist_ok=True)
 
     audio_path = f"media/{m.message_id}.ogg"
 
@@ -875,6 +1271,20 @@ async def on_voice(update, context):
             )
 
             method = "Local Whisper fallback"
+
+        nq_state = context.user_data.get("newquote_state")
+        if (
+            nq_state is not None
+            and nq_state.get("step") == "awaiting_description"
+            and is_owner_telegram_id(m.chat_id)
+        ):
+            reply = (
+                f"VOICE TRANSCRIPTION ({method}):\n{transcription}\n\n"
+                + _begin_newquote_extraction(context, transcription)
+            )
+            await m.reply_text(reply)
+            save(m.chat_id, "out", "text", reply)
+            return
 
         reply = (
             "VOICE TRANSCRIPTION COMPLETED\n"
@@ -921,6 +1331,7 @@ async def on_voice(update, context):
 async def on_photo(update, context):
 
     m = update.message
+    os.makedirs("media", exist_ok=True)
 
     telegram_file = await m.photo[-1].get_file()
 
@@ -1036,6 +1447,867 @@ async def on_photo(update, context):
     )
 
 
+# OWNER AUTHORIZATION HELPER
+
+
+async def _ensure_owner(update):
+    chat_id = update.effective_chat.id
+    if get_owner_telegram_id() is None:
+        await update.message.reply_text(
+            "Owner Telegram ID is not configured in .env."
+        )
+        return False
+    if not is_owner_telegram_id(chat_id):
+        await update.message.reply_text(
+            "Unauthorized: only the configured factory owner can use this command."
+        )
+        return False
+    return True
+
+
+# AUTO-RFQ COMMANDS (OWNER ONLY)
+
+
+async def rfq_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    raw_args = " ".join(context.args or []).strip()
+
+    if raw_args:
+        parts = [part.strip() for part in raw_args.split("|")]
+        if len(parts) == 3:
+            material, quantity, required_by_date = parts
+            specifications = "Standard specification"
+        elif len(parts) == 4:
+            material, quantity, specifications, required_by_date = parts
+        else:
+            await update.message.reply_text(
+                "Invalid /rfq format.\n\n"
+                "Use:\n"
+                "/rfq Material | Quantity | Specifications | Required-by date\n"
+                "Example: /rfq Mild Steel Sheet | 200 kg | 2mm thickness | 2026-12-15\n\n"
+                "Or send /rfq with no arguments for step-by-step entry."
+            )
+            return
+
+        try:
+            rfq = create_rfq_draft(
+                owner_telegram_id=chat_id,
+                material=material,
+                quantity=quantity,
+                specifications=specifications,
+                required_by_date=required_by_date,
+            )
+        except ValueError as error:
+            await update.message.reply_text(f"Could not create RFQ draft: {error}")
+            return
+
+        recipients = get_eligible_rfq_recipients(chat_id)
+        context.user_data["pending_rfq_id"] = rfq["id"]
+        reply = format_rfq_preview(rfq, recipients)
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    context.user_data["rfq_draft"] = {"step": "material"}
+    reply = (
+        "CREATING NEW RFQ DRAFT\n\n"
+        "Enter material name (for example: Mild Steel Sheet).\n"
+        "Use /cancelrfq to cancel."
+    )
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def confirm_rfq_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    rfq_id = None
+
+    if context.args:
+        try:
+            rfq_id = int(context.args[0])
+            if rfq_id <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Invalid RFQ ID. Please provide a positive number.")
+            return
+    else:
+        rfq_id = context.user_data.get("pending_rfq_id")
+
+    if rfq_id is None:
+        await update.message.reply_text(
+            "No RFQ draft selected. Use /rfq first or provide /confirmrfq <id>."
+        )
+        return
+
+    await _finalize_rfq_send(update, context, rfq_id)
+
+
+async def cancel_rfq_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    context.user_data.pop("rfq_draft", None)
+
+    rfq_id = None
+    if context.args:
+        try:
+            rfq_id = int(context.args[0])
+        except ValueError:
+            await update.message.reply_text("Invalid RFQ ID.")
+            return
+    else:
+        rfq_id = context.user_data.pop("pending_rfq_id", None)
+
+    if rfq_id is not None:
+        try:
+            cancel_rfq_draft(rfq_id, chat_id)
+            reply = f"RFQ draft #{rfq_id} cancelled."
+        except (ValueError, PermissionError) as error:
+            reply = f"Could not cancel RFQ: {error}"
+    else:
+        reply = "Active RFQ draft cleared."
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def list_rfqs_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    rfqs = get_recent_rfqs(limit=10)
+    if not rfqs:
+        await update.message.reply_text("No RFQs recorded yet.")
+        return
+
+    lines = ["RECENT RFQS", ""]
+    for rfq in rfqs:
+        sent = rfq.get("sent_count") or 0
+        failed = rfq.get("failed_count") or 0
+        lines.append(
+            f"RFQ #{rfq['id']} | {rfq['material']} | {rfq['quantity']} | "
+            f"Due: {rfq['required_by_date']} | Status: {rfq['status']} "
+            f"(Sent: {sent}, Failed: {failed})"
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+async def retry_rfq_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Provide an RFQ ID. Example: /retryrfq 1")
+        return
+
+    try:
+        rfq_id = int(context.args[0])
+        if rfq_id <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Invalid RFQ ID. Please provide a positive number.")
+        return
+
+    chat_id = update.effective_chat.id
+
+    async def _send_telegram(target_chat_id, text):
+        await context.bot.send_message(chat_id=target_chat_id, text=text)
+
+    try:
+        result = await retry_failed_rfq_deliveries(rfq_id, chat_id, _send_telegram)
+    except (ValueError, PermissionError) as error:
+        reply = f"COULD NOT RETRY RFQ\n\n{error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    sent = result["sent"]
+    failed = result["failed"]
+    skipped = result.get("skipped") or []
+
+    lines = [f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})", ""]
+    lines.append(f"Retried Sent: {len(sent)}")
+    for item in sent:
+        lines.append(f"- {item['supplier_name']}: SENT")
+
+    if failed:
+        lines.append("")
+        lines.append(f"Still Failed: {len(failed)}")
+        for item in failed:
+            lines.append(f"- {item['supplier_name']}: FAILED ({item['error']})")
+
+    if skipped:
+        lines.append("")
+        lines.append(f"Skipped ({len(skipped)}):")
+        for item in skipped:
+            lines.append(f"- {item['supplier_name']}: {item['reason']}")
+
+    reply = "\n".join(lines)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+# LANDED-COST COMPARISON & PRICE MEMORY COMMANDS (OWNER ONLY)
+
+
+async def compare_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    raw_query = " ".join(context.args or []).strip()
+    if not raw_query:
+        await update.message.reply_text(
+            "Please provide a material name.\n"
+            "Example: /compare Mild Steel Sheet\n"
+            "Optional specification: /compare Mild Steel Sheet | 2mm"
+        )
+        return
+
+    if "|" in raw_query:
+        material, specifications = [part.strip() for part in raw_query.split("|", 1)]
+        specifications = specifications or None
+    else:
+        material, specifications = raw_query, None
+
+    try:
+        results = get_supplier_cost_comparison(material, specifications=specifications)
+    except ValueError as error:
+        await update.message.reply_text(f"Comparison blocked: {error}")
+        return
+
+    if not results:
+        await update.message.reply_text(
+            f"No complete compatible registered supplier quotations found for '{raw_query}'."
+        )
+        return
+
+    lines = [
+        f"LANDED COST COMPARISON: {raw_query}",
+        "Ranked by effective cost per kg ascending (total cost tie-breaker).",
+        "",
+    ]
+
+    for rank, item in enumerate(results, start=1):
+        spec_line = f"  Specs: {item['specifications']}\n" if item.get("specifications") else ""
+        lines.extend([
+            f"Rank {rank}: {item['supplier']} (Quote #{item['quotation_id']})",
+            f"  Quantity: {item['quantity_kg']} kg | Rate: ₹{item['price_per_kg']}/kg",
+            *( [f"  Specs: {item['specifications']}"] if item.get("specifications") else [] ),
+            f"  Material Cost: ₹{item['material_cost']}",
+            f"  GST ({item['gst']} / {item['gst_status']}): ₹{item['gst_amount']}",
+            f"  Transport: ₹{item['transport']}",
+            f"  Total Cost: ₹{item['estimated_total']}",
+            f"  Effective Cost/kg: ₹{item['effective_cost_per_kg']}/kg",
+            "",
+        ])
+
+    lines.append("Use /propose <quotation_id> to submit a quotation for owner approval.")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def retry_rfq_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Provide an RFQ ID. Example: /retryrfq 1")
+        return
+
+    try:
+        rfq_id = int(context.args[0])
+        if rfq_id <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Invalid RFQ ID. Please provide a positive number.")
+        return
+
+    chat_id = update.effective_chat.id
+
+    async def _send_telegram(target_chat_id, text):
+        await context.bot.send_message(chat_id=target_chat_id, text=text)
+
+    try:
+        result = await retry_failed_rfq_deliveries(rfq_id, chat_id, _send_telegram)
+    except (ValueError, PermissionError) as error:
+        reply = f"COULD NOT RETRY RFQ\n\n{error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    sent = result["sent"]
+    failed = result["failed"]
+    skipped = result.get("skipped") or []
+
+    lines = [f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})", ""]
+    lines.append(f"Retried Sent: {len(sent)}")
+    for item in sent:
+        lines.append(f"- {item['supplier_name']}: SENT")
+
+    if failed:
+        lines.append("")
+        lines.append(f"Still Failed: {len(failed)}")
+        for item in failed:
+            lines.append(f"- {item['supplier_name']}: FAILED ({item['error']})")
+
+    if skipped:
+        lines.append("")
+        lines.append(f"Skipped ({len(skipped)}):")
+        for item in skipped:
+            lines.append(f"- {item['supplier_name']}: {item['reason']}")
+
+    reply = "\n".join(lines)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def price_history_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    material = " ".join(context.args or []).strip() or None
+    summaries = get_price_memory_summary(material=material)
+
+    if not summaries:
+        await update.message.reply_text(
+            "No real registered supplier price history found."
+        )
+        return
+
+    lines = ["SUPPLIER PRICE MEMORY", ""]
+    for item in summaries:
+        lines.append(f"{item['supplier']} - {item['material']} ({item['record_count']} quotes)")
+        if item["has_sufficient_history"]:
+            pct = item["percentage_change"]
+            pct_str = f"{pct:+.2f}%" if pct is not None else "N/A"
+            lines.append(
+                f"  Previous: ₹{item['previous_price']}/kg | "
+                f"Current: ₹{item['current_price']}/kg | Change: {pct_str}"
+            )
+            if item["alert_triggered"]:
+                lines.append(f"  {item['alert_message']}")
+        else:
+            lines.append(
+                f"  Current: ₹{item['current_price']}/kg (Insufficient history for change/alert)"
+            )
+        lines.append("")
+
+    await update.message.reply_text("\n".join(lines).strip())
+
+
+# OWNER APPROVAL GATE COMMANDS (OWNER ONLY)
+
+
+async def propose_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "Provide a quotation ID to propose for purchase approval.\n"
+            "Example: /propose 13"
+        )
+        return
+
+    try:
+        quotation_id = int(context.args[0])
+        if quotation_id <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Invalid quotation ID.")
+        return
+
+    notes = " ".join(context.args[1:]).strip() or None
+
+    try:
+        decision = create_purchase_proposal(
+            quotation_id=quotation_id,
+            proposed_by_chat_id=update.effective_chat.id,
+            notes=notes,
+        )
+    except ValueError as error:
+        await update.message.reply_text(f"Cannot create proposal: {error}")
+        return
+
+    reply = (
+        f"PURCHASE DECISION QUEUED (Decision #{decision['id']})\n\n"
+        f"Quotation ID: #{decision['quotation_id']}\n"
+        f"Supplier: {decision.get('supplier')}\n"
+        f"Material: {decision.get('material')}\n"
+        f"Quantity: {decision.get('quantity_kg')} kg\n"
+        f"GST ({decision.get('gst')} / {decision.get('gst_status')}): ₹{decision.get('gst_amount')}\n"
+        f"Transport: ₹{decision.get('transport')}\n"
+        f"Total Cost: ₹{decision.get('estimated_total')}\n"
+        f"Effective Cost/kg: ₹{decision.get('effective_cost_per_kg')}/kg\n"
+        f"Delivery Terms: {decision.get('delivery_terms')}\n"
+        f"Payment Terms: {decision.get('payment_terms')}\n"
+        f"Supplier Reliability: {decision.get('reliability_summary')}\n"
+        f"Status: {decision['decision_status']}\n\n"
+        f"Use /approve {decision['id']} or /reject {decision['id']} to record your decision.\n"
+        "Note: Approvals are internal recorded decisions only. No order or payment is placed."
+    )
+    await update.message.reply_text(reply)
+    save(update.effective_chat.id, "out", "text", reply)
+
+
+async def pending_decisions_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    pending = get_pending_decisions()
+    if not pending:
+        await update.message.reply_text("No pending purchase decisions.")
+        return
+
+    lines = ["PENDING OWNER DECISIONS", ""]
+    for item in pending:
+        ref = f"Quote #{item['quotation_id']}" if item.get("quotation_id") else f"RFQ #{item['rfq_id']}"
+        lines.extend([
+            f"Decision #{item['id']} ({ref})",
+            f"  Supplier: {item.get('supplier') or 'N/A'} | Material: {item.get('material') or item.get('rfq_material') or 'N/A'}",
+            f"  Quantity: {item.get('quantity_kg')} kg | Total Cost: ₹{item.get('estimated_total')} | Effective/kg: ₹{item.get('effective_cost_per_kg')}",
+            f"  Delivery Terms: {item.get('delivery_terms', 'Not specified')} | Payment Terms: {item.get('payment_terms', 'Not specified')}",
+            f"  Reliability: {item.get('reliability_summary', 'No delivery performance data recorded')}",
+            f"  Commands: /approve {item['id']} | /reject {item['id']}",
+            "",
+        ])
+
+    await update.message.reply_text("\n".join(lines).strip())
+
+
+async def approve_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Provide a decision ID. Example: /approve 1")
+        return
+
+    try:
+        decision_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("Invalid decision ID.")
+        return
+
+    notes = " ".join(context.args[1:]).strip() or None
+
+    try:
+        updated = record_owner_decision(
+            decision_id=decision_id,
+            actor_telegram_id=update.effective_chat.id,
+            decision="APPROVED",
+            notes=notes,
+        )
+    except (ValueError, PermissionError) as error:
+        await update.message.reply_text(f"Approval failed: {error}")
+        return
+
+    reply = (
+        f"PURCHASE DECISION APPROVED (Decision #{updated['id']})\n\n"
+        f"Quotation ID: {updated.get('quotation_id')}\n"
+        f"RFQ ID: {updated.get('rfq_id')}\n"
+        f"Supplier: {updated.get('supplier') or 'N/A'}\n"
+        f"Material: {updated.get('material') or 'N/A'}\n"
+        f"Total Cost: ₹{updated.get('estimated_total')}\n"
+        f"Decided at: {updated.get('decided_at')}\n\n"
+        "Internal decision recorded only. No order was placed and no payment was made."
+    )
+    await update.message.reply_text(reply)
+    save(update.effective_chat.id, "out", "text", reply)
+
+
+async def reject_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Provide a decision ID. Example: /reject 1")
+        return
+
+    try:
+        decision_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("Invalid decision ID.")
+        return
+
+    notes = " ".join(context.args[1:]).strip() or None
+
+    try:
+        updated = record_owner_decision(
+            decision_id=decision_id,
+            actor_telegram_id=update.effective_chat.id,
+            decision="REJECTED",
+            notes=notes,
+        )
+    except (ValueError, PermissionError) as error:
+        await update.message.reply_text(f"Rejection failed: {error}")
+        return
+
+    reply = (
+        f"PURCHASE DECISION REJECTED (Decision #{updated['id']})\n\n"
+        f"Quotation ID: {updated.get('quotation_id')}\n"
+        f"RFQ ID: {updated.get('rfq_id')}\n"
+        f"Decided at: {updated.get('decided_at')}\n\n"
+        "Internal decision recorded."
+    )
+    await update.message.reply_text(reply)
+    save(update.effective_chat.id, "out", "text", reply)
+
+
+async def decisions_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    decisions = get_recent_decisions(limit=10)
+    if not decisions:
+        await update.message.reply_text("No purchase decisions recorded yet.")
+        return
+
+    lines = ["RECENT PURCHASE DECISIONS", ""]
+    for item in decisions:
+        lines.append(
+            f"Decision #{item['id']} | Status: {item['decision_status']} | "
+            f"Quote: {item.get('quotation_id')} | RFQ: {item.get('rfq_id')} | "
+            f"Decided: {item.get('decided_at') or 'Pending'}"
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+async def retry_rfq_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Provide an RFQ ID. Example: /retryrfq 1")
+        return
+
+    try:
+        rfq_id = int(context.args[0])
+        if rfq_id <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Invalid RFQ ID. Please provide a positive number.")
+        return
+
+    chat_id = update.effective_chat.id
+
+    async def _send_telegram(target_chat_id, text):
+        await context.bot.send_message(chat_id=target_chat_id, text=text)
+
+    try:
+        result = await retry_failed_rfq_deliveries(rfq_id, chat_id, _send_telegram)
+    except (ValueError, PermissionError) as error:
+        reply = f"COULD NOT RETRY RFQ\n\n{error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    sent = result["sent"]
+    failed = result["failed"]
+    skipped = result.get("skipped") or []
+
+    lines = [f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})", ""]
+    lines.append(f"Retried Sent: {len(sent)}")
+    for item in sent:
+        lines.append(f"- {item['supplier_name']}: SENT")
+
+    if failed:
+        lines.append("")
+        lines.append(f"Still Failed: {len(failed)}")
+        for item in failed:
+            lines.append(f"- {item['supplier_name']}: FAILED ({item['error']})")
+
+    if skipped:
+        lines.append("")
+        lines.append(f"Skipped ({len(skipped)}):")
+        for item in skipped:
+            lines.append(f"- {item['supplier_name']}: {item['reason']}")
+
+    reply = "\n".join(lines)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+# OWNER-ONLY SUPPLIER ONBOARDING & LINKING COMMANDS
+
+
+def _prepare_supplier_registration_preview(
+    context,
+    owner_chat_id,
+    supplier_name,
+    company_name=None,
+    phone_number=None,
+    telegram_chat_id=None,
+):
+    if is_sample_supplier(supplier_name=supplier_name, company_name=company_name):
+        return (
+            "Registration rejected: genuine supplier names cannot start with 'SAMPLE'."
+        )
+
+    try:
+        validated = validate_supplier_registration(
+            supplier_name=supplier_name,
+            company_name=company_name,
+            phone_number=phone_number,
+            telegram_chat_id=telegram_chat_id,
+            owner_telegram_id=owner_chat_id,
+        )
+    except ValueError as error:
+        return f"Supplier validation failed: {error}"
+
+    context.user_data["pending_supplier_registration"] = validated
+    return (
+        "SUPPLIER REGISTRATION PREVIEW\n\n"
+        f"Contact Name: {validated['supplier_name']}\n"
+        f"Company Name: {validated['company_name'] or 'Not provided'}\n"
+        f"Phone: {validated['phone_number'] or 'Not provided'}\n"
+        f"Telegram ID: {mask_telegram_id(validated['telegram_chat_id'])}\n\n"
+        "No database changes have been made yet.\n"
+        "Reply CONFIRM (or /confirmsupplier) to register, or /cancelsupplier (or CANCEL) to cancel."
+    )
+
+
+def _prepare_supplier_link_preview(
+    context,
+    owner_chat_id,
+    supplier_id,
+    telegram_chat_id,
+):
+    try:
+        supplier, validated_chat_id = validate_telegram_link(
+            supplier_id=supplier_id,
+            chat_id=telegram_chat_id,
+            owner_telegram_id=owner_chat_id,
+        )
+    except ValueError as error:
+        return f"Supplier link validation failed: {error}"
+
+    if is_sample_supplier(
+        supplier_name=supplier.get("supplier_name"),
+        company_name=supplier.get("company_name"),
+    ):
+        return "Linking rejected: sample/test suppliers cannot be linked to Telegram accounts."
+
+    context.user_data["pending_supplier_link"] = {
+        "supplier_id": supplier["id"],
+        "supplier_name": supplier["supplier_name"],
+        "company_name": supplier.get("company_name"),
+        "telegram_chat_id": validated_chat_id,
+    }
+
+    return (
+        "SUPPLIER TELEGRAM LINK PREVIEW\n\n"
+        f"Supplier ID: #{supplier['id']}\n"
+        f"Contact Name: {supplier['supplier_name']}\n"
+        f"Company Name: {supplier.get('company_name') or 'Not provided'}\n"
+        f"Telegram ID: {mask_telegram_id(validated_chat_id)}\n\n"
+        "No database changes have been made yet.\n"
+        "Reply CONFIRM (or /confirmsupplier) to link, or /cancelsupplier (or CANCEL) to cancel."
+    )
+
+
+async def _finalize_supplier_registration(update, context):
+    chat_id = update.effective_chat.id
+    pending = context.user_data.get("pending_supplier_registration")
+    if not pending:
+        await update.message.reply_text("No pending supplier registration to confirm.")
+        return
+
+    try:
+        supplier_id = register_supplier(
+            supplier_name=pending["supplier_name"],
+            company_name=pending.get("company_name"),
+            phone_number=pending.get("phone_number"),
+            telegram_chat_id=pending.get("telegram_chat_id"),
+            owner_telegram_id=chat_id,
+        )
+    except ValueError as error:
+        context.user_data.pop("pending_supplier_registration", None)
+        reply = f"Supplier registration failed: {error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    context.user_data.pop("pending_supplier_registration", None)
+    masked_tg = mask_telegram_id(pending.get("telegram_chat_id"))
+    logging.info("Registered supplier #%s (%s) TG=%s", supplier_id, pending["supplier_name"], masked_tg)
+
+    reply = (
+        "SUPPLIER REGISTERED SUCCESSFULLY\n\n"
+        f"Supplier ID: #{supplier_id}\n"
+        f"Contact Name: {pending['supplier_name']}\n"
+        f"Company Name: {pending.get('company_name') or 'Not provided'}\n"
+        f"Telegram ID: {masked_tg}"
+    )
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def _finalize_supplier_link(update, context):
+    chat_id = update.effective_chat.id
+    pending = context.user_data.get("pending_supplier_link")
+    if not pending:
+        await update.message.reply_text("No pending supplier Telegram link to confirm.")
+        return
+
+    try:
+        link_telegram_account(
+            supplier_id=pending["supplier_id"],
+            chat_id=pending["telegram_chat_id"],
+            owner_telegram_id=chat_id,
+        )
+    except ValueError as error:
+        context.user_data.pop("pending_supplier_link", None)
+        reply = f"Supplier linking failed: {error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    context.user_data.pop("pending_supplier_link", None)
+    masked_tg = mask_telegram_id(pending["telegram_chat_id"])
+    logging.info("Linked supplier #%s to Telegram %s", pending["supplier_id"], masked_tg)
+
+    reply = (
+        "SUPPLIER TELEGRAM LINKED SUCCESSFULLY\n\n"
+        f"Supplier ID: #{pending['supplier_id']}\n"
+        f"Contact Name: {pending['supplier_name']}\n"
+        f"Company Name: {pending.get('company_name') or 'Not provided'}\n"
+        f"Telegram ID: {masked_tg}"
+    )
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def register_supplier_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    context.user_data.pop("supplier_link_draft", None)
+    context.user_data.pop("pending_supplier_link", None)
+
+    raw_args = " ".join(context.args or []).strip()
+    if raw_args:
+        parts = [part.strip() for part in raw_args.split("|")]
+        if len(parts) not in (2, 3, 4):
+            await update.message.reply_text(
+                "Invalid /registersupplier format.\n\n"
+                "Use:\n"
+                "/registersupplier Contact Name | Company Name | +9198XXXXXXXX\n"
+                "Optional 4th field: | Telegram_ID\n"
+                "Or send /registersupplier with no arguments for step-by-step entry."
+            )
+            return
+
+        supplier_name = parts[0]
+        company_name = None if len(parts) < 2 or parts[1].lower() in ("", "-", "skip", "none") else parts[1]
+        phone_number = None if len(parts) < 3 or parts[2].lower() in ("", "-", "skip", "none") else parts[2]
+        telegram_chat_id = None if len(parts) < 4 or parts[3].lower() in ("", "-", "skip", "none") else parts[3]
+
+        reply = _prepare_supplier_registration_preview(
+            context=context,
+            owner_chat_id=chat_id,
+            supplier_name=supplier_name,
+            company_name=company_name,
+            phone_number=phone_number,
+            telegram_chat_id=telegram_chat_id,
+        )
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    context.user_data["supplier_reg_draft"] = {"step": "supplier_name"}
+    reply = (
+        "REGISTERING NEW SUPPLIER\n\n"
+        "Enter supplier contact name.\n"
+        "Use /cancelsupplier to cancel."
+    )
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def link_supplier_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    context.user_data.pop("supplier_reg_draft", None)
+    context.user_data.pop("pending_supplier_registration", None)
+
+    if len(context.args or []) == 2:
+        reply = _prepare_supplier_link_preview(
+            context=context,
+            owner_chat_id=chat_id,
+            supplier_id=context.args[0],
+            telegram_chat_id=context.args[1],
+        )
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    if context.args:
+        await update.message.reply_text(
+            "Invalid /linksupplier format.\n\n"
+            "Use: /linksupplier <supplier_id> <telegram_chat_id>\n"
+            "Or send /linksupplier with no arguments for guided selection."
+        )
+        return
+
+    suppliers = get_all_suppliers()
+    if not suppliers:
+        await update.message.reply_text("No suppliers registered yet. Use /registersupplier first.")
+        return
+
+    lines = ["LINK SUPPLIER TELEGRAM ACCOUNT", "", "Registered suppliers:"]
+    for s in suppliers:
+        tg_display = mask_telegram_id(s.get("telegram_chat_id"))
+        lines.append(f"ID {s['id']} | {s['supplier_name']} ({s.get('company_name') or '-'}) | TG: {tg_display}")
+    lines.append("")
+    lines.append("Enter supplier ID to link (or /cancelsupplier to cancel):")
+
+    context.user_data["supplier_link_draft"] = {"step": "supplier_id"}
+    reply = "\n".join(lines)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def confirm_supplier_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    if context.user_data.get("pending_supplier_registration") is not None:
+        await _finalize_supplier_registration(update, context)
+        return
+
+    if context.user_data.get("pending_supplier_link") is not None:
+        await _finalize_supplier_link(update, context)
+        return
+
+    await update.message.reply_text(
+        "No pending supplier registration or Telegram link to confirm."
+    )
+
+
+async def cancel_supplier_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    context.user_data.pop("supplier_reg_draft", None)
+    context.user_data.pop("pending_supplier_registration", None)
+    context.user_data.pop("supplier_link_draft", None)
+    context.user_data.pop("pending_supplier_link", None)
+
+    reply = "Pending supplier onboarding/linking cancelled. No database changes were made."
+    await update.message.reply_text(reply)
+    save(update.effective_chat.id, "out", "text", reply)
+
+
 # START COMMAND
 
 async def start(update, context):
@@ -1043,58 +2315,661 @@ async def start(update, context):
     await update.message.reply_text(
         "Welcome to FactoryMate!\n\n"
         "Your Smart Manufacturing Partner.\n\n"
-        "Send a supplier quotation as text or a voice note.\n"
-        "Voice notes will be transcribed for your verification.\n\n"
+        "Send a supplier quotation as text, voice note, or photo.\n"
+        "Voice notes and photos will be extracted for your verification.\n\n"
+        "Supplier commands:\n"
         "Use /myid to view your Telegram account ID.\n"
-        "Use /cancelquote to cancel a pending quotation.\\n"
-        "Use /completequote ID to complete an incomplete quotation."
+        "Use /cancelquote to cancel a pending quotation.\n"
+        "Use /completequote ID to complete an incomplete quotation.\n\n"
+        "Owner commands:\n"
+        "/settings, /setmargin, /newquote, /override, /approvequote, /rejectquote, /cancelnewquote\n"
+        "/rfq, /confirmrfq, /retryrfq <id>, /cancelrfq, /rfqs\n"
+        "/registersupplier, /linksupplier, /confirmsupplier, /cancelsupplier\n"
+        "/compare <material>, /pricehistory [material]\n"
+        "/propose <quotation_id>, /pending, /approve <id>, /reject <id>, /decisions"
     )
+
+
+# OWNER CUSTOMER QUOTING, SETTINGS & GUARDRAIL COMMANDS
+
+
+def _begin_newquote_extraction(context, description_text, gemini_call=None):
+    extraction = extract_job_details(description_text, gemini_call=gemini_call)
+    if extraction["fallback_to_manual"]:
+        context.user_data["newquote_state"] = {
+            "step": "manual_material",
+            "fields": {
+                "material": None,
+                "quantity_kg": None,
+                "size_or_specs": None,
+                "hours_estimate": None,
+                "deadline": None,
+            },
+        }
+        return (
+            "AUTO-EXTRACTION UNAVAILABLE — SWITCHING TO MANUAL ENTRY\n\n"
+            "No quantities or hours were guessed.\n"
+            "Enter material name (for example: Mild Steel Sheet), or /cancelnewquote:"
+        )
+
+    context.user_data["newquote_state"] = {
+        "step": "confirm_extracted",
+        "fields": extraction["fields"],
+    }
+    return format_extracted_job_confirmation(extraction["fields"])
+
+
+def _format_quote_breakdown(quote):
+    margin_display = (
+        f"{quote['actual_margin_pct']}%"
+        if quote.get("actual_margin_pct") is not None
+        else "N/A"
+    )
+    lines = [
+        f"CUSTOMER QUOTE BREAKDOWN (Quote #{quote['id']})",
+        f"Material: {quote['material']} ({quote['quantity_kg']} kg)",
+        f"Specs: {quote.get('specifications') or 'Standard'} | Deadline: {quote.get('deadline') or 'Not specified'}",
+        f"Material rate: Rs {format_inr(quote['material_rate_per_kg'])}/kg ({quote.get('rate_source') or 'MANUAL'})",
+        "",
+        f"Base material: Rs {format_inr(quote['material_cost'])}",
+        f"Waste ({quote['waste_pct']}%): Rs {format_inr(quote['waste_cost'])}",
+        f"Labour ({quote['hours_estimate']} hrs @ Rs {format_inr(quote['hourly_rate'])}/hr): Rs {format_inr(quote['labour_cost'])}",
+        f"Power ({quote['hours_estimate']} hrs @ Rs {format_inr(quote['power_cost_per_hour'])}/hr): Rs {format_inr(quote['power_cost'])}",
+        f"Rework ({quote['rework_pct']}%): Rs {format_inr(quote['rework_cost'])}",
+        f"Packing: Rs {format_inr(quote['packing_cost'])} | Transport: Rs {format_inr(quote['transport_cost'])} | Overhead: Rs {format_inr(quote['overhead_cost'])}",
+        "",
+        f"TOTAL COST PRICE: Rs {format_inr(quote['total_cost'])}",
+        f"Suggested Price ({quote['target_margin_pct']}% target margin): Rs {format_inr(quote['suggested_price'])}",
+        f"Minimum Safe Price ({quote['min_margin_pct']}% min margin): Rs {format_inr(quote['minimum_safe_price'])}",
+    ]
+    if quote.get("proposed_price") is not None:
+        lines.extend([
+            "",
+            f"Proposed Selling Price: Rs {format_inr(quote['proposed_price'])}",
+            f"Margin at Proposed Price: {margin_display}",
+            f"Guardrail Status: {quote['guardrail_status']}",
+        ])
+    return "\n".join(lines)
+
+
+def _prompt_next_after_fields(context, state):
+    fields = state["fields"]
+    missing_req = [
+        key for key in ("material", "quantity_kg", "hours_estimate")
+        if fields.get(key) is None
+    ]
+    if missing_req:
+        next_key = missing_req[0]
+        state["step"] = f"ask_missing_{next_key}"
+        prompts = {
+            "material": "Material is missing. Enter material name (e.g. Mild Steel Sheet):",
+            "quantity_kg": "Quantity is missing (not guessed). Enter quantity in kg (e.g. 100):",
+            "hours_estimate": "Estimated hours are missing (not guessed). Enter estimated work hours (e.g. 8):",
+        }
+        return prompts[next_key]
+
+    try:
+        lookup = lookup_latest_landed_material_rate(
+            fields["material"],
+            specifications=fields.get("size_or_specs"),
+        )
+    except ValueError as error:
+        state["landed_lookup"] = None
+        state["step"] = "awaiting_material_rate"
+        return (
+            f"Landed-cost history lookup note: {error}\n"
+            "Please enter material rate manually in Rs/kg:"
+        )
+
+    state["landed_lookup"] = lookup
+    state["step"] = "awaiting_material_rate"
+    if lookup["found"]:
+        lines = [
+            "VERIFIED LANDED MATERIAL RATE FOUND",
+            lookup["source_summary"],
+        ]
+        if lookup.get("warning"):
+            lines.append(lookup["warning"])
+        lines.append("")
+        lines.append(
+            f"Reply USE to accept Rs {format_inr(lookup['rate_per_kg'])}/kg, "
+            "or enter a custom material rate (Rs/kg):"
+        )
+        return "\n".join(lines)
+
+    return (
+        f"No verified landed supplier rate found for '{fields['material']}'.\n"
+        "FactoryMate will not assume a default rate.\n"
+        "Please enter the material rate in Rs/kg:"
+    )
+
+
+def _apply_field_edit(fields, text):
+    if "=" not in text:
+        return None
+    key_raw, val_raw = text.split("=", 1)
+    key_map = {
+        "material": "material",
+        "qty": "quantity_kg",
+        "quantity": "quantity_kg",
+        "quantity_kg": "quantity_kg",
+        "size": "size_or_specs",
+        "specs": "size_or_specs",
+        "spec": "size_or_specs",
+        "size_or_specs": "size_or_specs",
+        "hours": "hours_estimate",
+        "hours_estimate": "hours_estimate",
+        "deadline": "deadline",
+    }
+    target = key_map.get(key_raw.strip().lower())
+    if not target:
+        return f"Unknown field '{key_raw.strip()}'. Use material, quantity, size, hours, or deadline."
+
+    val_clean = val_raw.strip()
+    if target == "quantity_kg":
+        fields[target] = to_decimal(val_clean, "quantity_kg", allow_zero=False)
+    elif target == "hours_estimate":
+        fields[target] = to_decimal(val_clean, "hours_estimate", allow_zero=True)
+    else:
+        fields[target] = None if val_clean.lower() in ("", "none", "null", "skip") else val_clean
+    return format_extracted_job_confirmation(fields)
+
+
+async def _handle_newquote_text(update, context, message_text):
+    m = update.message
+    chat_id = update.effective_chat.id
+    state = context.user_data.get("newquote_state")
+    if state is None:
+        return False
+
+    step = state.get("step")
+    reply = None
+
+    if step == "awaiting_description":
+        if message_text.lower() == "manual":
+            state["fields"] = {
+                "material": None,
+                "quantity_kg": None,
+                "size_or_specs": None,
+                "hours_estimate": None,
+                "deadline": None,
+            }
+            state["step"] = "manual_material"
+            reply = "Enter material name (e.g. Mild Steel Sheet):"
+        else:
+            reply = _begin_newquote_extraction(context, message_text)
+
+    elif step == "manual_material":
+        state["fields"]["material"] = message_text.strip()
+        state["step"] = "manual_quantity"
+        reply = "Enter quantity in kg (e.g. 100):"
+
+    elif step == "manual_quantity":
+        try:
+            state["fields"]["quantity_kg"] = to_decimal(message_text, "quantity_kg", allow_zero=False)
+            state["step"] = "manual_specs"
+            reply = "Enter size/specifications (or type 'skip'):"
+        except ValueError as error:
+            reply = f"Invalid quantity: {error}\nPlease enter quantity in kg:"
+
+    elif step == "manual_specs":
+        state["fields"]["size_or_specs"] = None if message_text.lower() in ("skip", "-", "none") else message_text.strip()
+        state["step"] = "manual_hours"
+        reply = "Enter estimated work hours (e.g. 8):"
+
+    elif step == "manual_hours":
+        try:
+            state["fields"]["hours_estimate"] = to_decimal(message_text, "hours_estimate", allow_zero=True)
+            state["step"] = "manual_deadline"
+            reply = "Enter deadline (or type 'skip'):"
+        except ValueError as error:
+            reply = f"Invalid hours estimate: {error}\nPlease enter hours:"
+
+    elif step == "manual_deadline":
+        state["fields"]["deadline"] = None if message_text.lower() in ("skip", "-", "none") else message_text.strip()
+        state["step"] = "confirm_extracted"
+        reply = format_extracted_job_confirmation(state["fields"])
+
+    elif step == "confirm_extracted":
+        upper = message_text.upper()
+        if upper in ("CANCEL", "NO"):
+            context.user_data.pop("newquote_state", None)
+            reply = "New quote cancelled."
+        elif upper in ("CONFIRM", "YES"):
+            reply = _prompt_next_after_fields(context, state)
+        elif "=" in message_text:
+            try:
+                reply = _apply_field_edit(state["fields"], message_text)
+            except ValueError as error:
+                reply = f"Invalid field value: {error}"
+        else:
+            reply = (
+                "Reply CONFIRM to proceed, edit a field like 'hours=8' or 'quantity=100', "
+                "or /cancelnewquote to cancel."
+            )
+
+    elif step in ("ask_missing_material", "ask_missing_quantity_kg", "ask_missing_hours_estimate"):
+        try:
+            if step == "ask_missing_material":
+                if not message_text.strip():
+                    raise ValueError("Material name cannot be empty.")
+                state["fields"]["material"] = message_text.strip()
+            elif step == "ask_missing_quantity_kg":
+                state["fields"]["quantity_kg"] = to_decimal(message_text, "quantity_kg", allow_zero=False)
+            elif step == "ask_missing_hours_estimate":
+                state["fields"]["hours_estimate"] = to_decimal(message_text, "hours_estimate", allow_zero=True)
+            state["step"] = "confirm_extracted"
+            reply = format_extracted_job_confirmation(state["fields"])
+        except ValueError as error:
+            reply = f"Invalid input: {error}"
+
+    elif step == "awaiting_material_rate":
+        lookup = state.get("landed_lookup") or {}
+        if message_text.upper() == "USE" and lookup.get("found"):
+            state["material_rate_per_kg"] = lookup["rate_per_kg"]
+            state["rate_source"] = "COST_SERVICE_HISTORY"
+            state["rate_supplier"] = lookup.get("supplier_name")
+            state["rate_date"] = lookup.get("rate_date")
+            state["rate_is_stale"] = bool(lookup.get("is_stale"))
+            state["step"] = "awaiting_adders"
+            reply = (
+                f"Using verified rate Rs {format_inr(state['material_rate_per_kg'])}/kg.\n\n"
+                "Enter packing, transport, and overhead costs in Rs (e.g. '200 500 300'), "
+                "or type 'skip' / '0' for zero extra costs:"
+            )
+        else:
+            try:
+                custom_rate = to_decimal(message_text, "material_rate_per_kg", allow_zero=True)
+                state["material_rate_per_kg"] = custom_rate
+                state["rate_source"] = "OWNER_MANUAL_INPUT"
+                state["rate_supplier"] = None
+                state["rate_date"] = None
+                state["rate_is_stale"] = False
+                state["step"] = "awaiting_adders"
+                reply = (
+                    f"Using owner rate Rs {format_inr(custom_rate)}/kg.\n\n"
+                    "Enter packing, transport, and overhead costs in Rs (e.g. '200 500 300'), "
+                    "or type 'skip' / '0' for zero extra costs:"
+                )
+            except ValueError as error:
+                reply = f"Invalid rate: {error}\nPlease enter numeric Rs/kg (or USE if shown above):"
+
+    elif step == "awaiting_adders":
+        try:
+            low = message_text.strip().lower()
+            if low in ("skip", "none", "0", "-"):
+                packing, transport, overhead = "0", "0", "0"
+            else:
+                tokens = [t for t in re.split(r"[\s,]+", message_text.strip()) if t]
+                if len(tokens) != 3:
+                    raise ValueError(
+                        "Provide 3 numbers for packing transport overhead (e.g. '200 500 300'), or 'skip'."
+                    )
+                packing, transport, overhead = tokens
+            fields = state["fields"]
+            quote = create_customer_quote(
+                chat_id,
+                material=fields["material"],
+                quantity_kg=fields["quantity_kg"],
+                hours_estimate=fields["hours_estimate"],
+                material_rate_per_kg=state["material_rate_per_kg"],
+                specifications=fields.get("size_or_specs"),
+                deadline=fields.get("deadline"),
+                rate_source=state.get("rate_source"),
+                rate_supplier=state.get("rate_supplier"),
+                rate_date=state.get("rate_date"),
+                rate_is_stale=state.get("rate_is_stale", False),
+                packing_cost=packing,
+                transport_cost=transport,
+                overhead_cost=overhead,
+            )
+            state["quote_id"] = quote["id"]
+            state["step"] = "awaiting_proposed_price"
+            reply = (
+                _format_quote_breakdown(quote)
+                + "\n\nEnter your proposed customer price in Rs "
+                + f"(or reply SUGGESTED to use Rs {format_inr(quote['suggested_price'])}):"
+            )
+        except (ValueError, PermissionError) as error:
+            reply = f"Could not calculate quote: {error}"
+
+    elif step == "awaiting_proposed_price":
+        quote_id = state["quote_id"]
+        quote = get_customer_quote(quote_id)
+        try:
+            price_val = (
+                quote["suggested_price"]
+                if message_text.upper() == "SUGGESTED"
+                else to_decimal(message_text, "proposed_price", allow_zero=True)
+            )
+            updated = evaluate_quote_proposed_price(quote_id, chat_id, price_val)
+            calc = updated["calculation"]
+            if calc["allowed"]:
+                state["step"] = "awaiting_final_approval"
+                reply = (
+                    _format_quote_breakdown(updated)
+                    + "\n\nMargin guardrail PASSED.\n"
+                    + f"Reply APPROVE (or /approvequote {quote_id}) to finalize, "
+                    + f"or REJECT (or /rejectquote {quote_id}) to discard."
+                )
+            elif calc["is_below_cost"]:
+                reply = (
+                    calc["block_message"]
+                    + "\n\nEnter a higher price, or for below-cost loss override send:\n"
+                    + f"/override {quote_id} CONFIRM LOSS <reason>"
+                )
+            else:
+                reply = (
+                    calc["block_message"]
+                    + "\n\nEnter a higher price, or override with:\n"
+                    + f"/override {quote_id} <reason>"
+                )
+        except (ValueError, PermissionError) as error:
+            reply = f"Invalid proposed price: {error}"
+
+    elif step == "awaiting_final_approval":
+        quote_id = state["quote_id"]
+        upper = message_text.upper()
+        if upper == "APPROVE":
+            try:
+                approved = approve_customer_quote(quote_id, chat_id)
+                context.user_data.pop("newquote_state", None)
+                reply = (
+                    f"CUSTOMER QUOTE #{approved['id']} APPROVED\n\n"
+                    f"Selling Price: Rs {format_inr(approved['proposed_price'])}\n"
+                    f"Margin: {approved['actual_margin_pct']}%\n"
+                    "Internal approval recorded. FactoryMate will never send quotes automatically."
+                )
+            except (ValueError, PermissionError) as error:
+                reply = f"Approval failed: {error}"
+        elif upper == "REJECT":
+            rejected = reject_customer_quote(quote_id, chat_id)
+            context.user_data.pop("newquote_state", None)
+            reply = f"CUSTOMER QUOTE #{rejected['id']} REJECTED and discarded."
+        else:
+            reply = (
+                f"Quote #{quote_id} is awaiting your approval.\n"
+                f"Reply APPROVE, REJECT, or use /approvequote {quote_id} / /rejectquote {quote_id}."
+            )
+
+    if reply is not None:
+        await m.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return True
+    return False
+
+
+async def settings_command(update, context):
+    if not await _ensure_owner(update):
+        return
+    chat_id = update.effective_chat.id
+    settings = get_owner_settings(chat_id)
+    reply = format_settings_message(settings, chat_id)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def setmargin_command(update, context):
+    if not await _ensure_owner(update):
+        return
+    chat_id = update.effective_chat.id
+    args = list(context.args or [])
+    if not args:
+        await update.message.reply_text(
+            "Usage:\n"
+            "  /setmargin <target_pct> <min_pct>\n"
+            "  /setmargin target=25 min=15 hourly=300 power=75 waste=5 rework=2\n\n"
+            "Formula: margin % = (Price - Cost) / Price x 100 (on selling price)."
+        )
+        return
+
+    updates = {}
+    key_map = {
+        "hourly": "hourly_rate",
+        "hourly_rate": "hourly_rate",
+        "power": "power_cost_per_hour",
+        "power_cost": "power_cost_per_hour",
+        "power_cost_per_hour": "power_cost_per_hour",
+        "waste": "default_waste_pct",
+        "waste_pct": "default_waste_pct",
+        "default_waste_pct": "default_waste_pct",
+        "rework": "default_rework_pct",
+        "rework_pct": "default_rework_pct",
+        "default_rework_pct": "default_rework_pct",
+        "target": "target_margin_pct",
+        "target_margin": "target_margin_pct",
+        "target_margin_pct": "target_margin_pct",
+        "min": "min_margin_pct",
+        "min_margin": "min_margin_pct",
+        "min_margin_pct": "min_margin_pct",
+    }
+
+    try:
+        if all("=" not in a for a in args):
+            if len(args) != 2:
+                raise ValueError("Provide <target_pct> <min_pct> or key=value pairs.")
+            updates["target_margin_pct"] = args[0]
+            updates["min_margin_pct"] = args[1]
+        else:
+            for item in args:
+                if "=" not in item:
+                    raise ValueError(f"Expected key=value, got '{item}'.")
+                k, v = item.split("=", 1)
+                field = key_map.get(k.strip().lower())
+                if not field:
+                    raise ValueError(f"Unknown setting '{k.strip()}'.")
+                updates[field] = v.strip()
+
+        saved = update_owner_settings(chat_id, **updates)
+        reply = "SETTINGS UPDATED\n\n" + format_settings_message(saved, chat_id)
+    except (ValueError, PermissionError) as error:
+        reply = f"Could not update settings: {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def newquote_command(update, context):
+    if not await _ensure_owner(update):
+        return
+    chat_id = update.effective_chat.id
+    context.user_data.pop("newquote_state", None)
+
+    raw_args = " ".join(context.args or []).strip()
+    if raw_args:
+        reply = _begin_newquote_extraction(context, raw_args)
+    else:
+        context.user_data["newquote_state"] = {"step": "awaiting_description"}
+        reply = (
+            "NEW CUSTOMER QUOTE\n\n"
+            "Describe the job in text or a voice note (material, quantity in kg, "
+            "size/specs, estimated hours, deadline), or type 'manual' for step-by-step entry.\n"
+            "Use /cancelnewquote to cancel."
+        )
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def cancel_newquote_command(update, context):
+    if not await _ensure_owner(update):
+        return
+    context.user_data.pop("newquote_state", None)
+    reply = "Active customer quote draft cancelled."
+    await update.message.reply_text(reply)
+    save(update.effective_chat.id, "out", "text", reply)
+
+
+async def override_quote_command(update, context):
+    if not await _ensure_owner(update):
+        return
+    chat_id = update.effective_chat.id
+    args = list(context.args or [])
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Explicit override requires quote ID and typed reason:\n"
+            "  /override <quote_id> <reason>\n"
+            "For below-cost quotes:\n"
+            "  /override <quote_id> CONFIRM LOSS <reason>"
+        )
+        return
+
+    try:
+        quote_id = int(args[0])
+        if quote_id <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Invalid quote ID.")
+        return
+
+    rest = " ".join(args[1:]).strip()
+    confirm_loss = False
+    upper_rest = rest.upper()
+    if upper_rest == "CONFIRM LOSS" or upper_rest.startswith("CONFIRM LOSS "):
+        confirm_loss = True
+        reason = rest[len("CONFIRM LOSS"):].strip()
+    else:
+        reason = rest
+
+    try:
+        result = override_customer_quote(
+            quote_id,
+            chat_id,
+            reason,
+            confirm_loss=confirm_loss,
+        )
+        ov = result["override"]
+        nq = context.user_data.get("newquote_state")
+        if nq and nq.get("quote_id") == quote_id:
+            context.user_data.pop("newquote_state", None)
+        reply = (
+            f"OVERRIDE RECORDED & QUOTE #{quote_id} APPROVED\n\n"
+            f"Override Type: {ov['override_type']}\n"
+            f"Price: Rs {format_inr(ov['price'])}\n"
+            f"Margin: {ov['margin_pct']}%\n"
+            f"Shortfall vs safe price: Rs {format_inr(ov['shortfall'])}\n"
+            f"Loss amount: Rs {format_inr(ov['loss_amount'])}\n"
+            f"Reason: {ov['reason']}\n"
+            f"Timestamp: {ov['created_at']}\n\n"
+            "Internal override logged. No quote was sent automatically."
+        )
+    except BelowCostOverrideError as error:
+        reply = str(error)
+    except (ValueError, PermissionError) as error:
+        reply = f"Override rejected: {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def approve_customer_quote_command(update, context):
+    if not await _ensure_owner(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /approvequote <quote_id>")
+        return
+    try:
+        quote_id = int(context.args[0])
+        approved = approve_customer_quote(quote_id, update.effective_chat.id)
+        nq = context.user_data.get("newquote_state")
+        if nq and nq.get("quote_id") == quote_id:
+            context.user_data.pop("newquote_state", None)
+        reply = (
+            f"CUSTOMER QUOTE #{approved['id']} APPROVED\n"
+            f"Price: Rs {format_inr(approved['proposed_price'])} | Margin: {approved['actual_margin_pct']}%\n"
+            "Internal decision recorded only."
+        )
+    except (ValueError, PermissionError) as error:
+        reply = f"Could not approve quote: {error}"
+    await update.message.reply_text(reply)
+
+
+async def reject_customer_quote_command(update, context):
+    if not await _ensure_owner(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /rejectquote <quote_id>")
+        return
+    try:
+        quote_id = int(context.args[0])
+        rejected = reject_customer_quote(quote_id, update.effective_chat.id)
+        nq = context.user_data.get("newquote_state")
+        if nq and nq.get("quote_id") == quote_id:
+            context.user_data.pop("newquote_state", None)
+        reply = f"CUSTOMER QUOTE #{rejected['id']} REJECTED."
+    except (ValueError, PermissionError) as error:
+        reply = f"Could not reject quote: {error}"
+    await update.message.reply_text(reply)
 
 
 # START TELEGRAM BOT
 
-app = ApplicationBuilder().token(TOKEN).build()
+def build_application():
+    """Build and configure the FactoryMate Telegram bot application."""
 
-app.add_handler(
-    CommandHandler("start", start)
-)
+    load_dotenv()
+    initialize_database()
+    token = get_telegram_token()
 
-app.add_handler(
-    CommandHandler("myid", my_id)
-)
+    application = ApplicationBuilder().token(token).build()
 
-app.add_handler(
-    CommandHandler("cancelquote", cancel_quote)
-)
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("myid", my_id))
+    application.add_handler(CommandHandler("cancelquote", cancel_quote))
+    application.add_handler(CommandHandler("completequote", complete_quote_command))
 
-app.add_handler(
-    CommandHandler("completequote", complete_quote_command)
-)
+    application.add_handler(CommandHandler("rfq", rfq_command))
+    application.add_handler(CommandHandler("confirmrfq", confirm_rfq_command))
+    application.add_handler(CommandHandler("retryrfq", retry_rfq_command))
+    application.add_handler(CommandHandler("cancelrfq", cancel_rfq_command))
+    application.add_handler(CommandHandler("rfqs", list_rfqs_command))
 
-app.add_handler(
-    MessageHandler(
-        filters.TEXT & ~filters.COMMAND,
-        on_text
+    application.add_handler(CommandHandler("registersupplier", register_supplier_command))
+    application.add_handler(CommandHandler("linksupplier", link_supplier_command))
+    application.add_handler(CommandHandler("confirmsupplier", confirm_supplier_command))
+    application.add_handler(CommandHandler("cancelsupplier", cancel_supplier_command))
+
+    application.add_handler(CommandHandler("compare", compare_command))
+    application.add_handler(CommandHandler("pricehistory", price_history_command))
+
+    application.add_handler(CommandHandler("propose", propose_command))
+    application.add_handler(CommandHandler("pending", pending_decisions_command))
+    application.add_handler(CommandHandler("approve", approve_command))
+    application.add_handler(CommandHandler("reject", reject_command))
+    application.add_handler(CommandHandler("decisions", decisions_command))
+
+    application.add_handler(CommandHandler("settings", settings_command))
+    application.add_handler(CommandHandler("setmargin", setmargin_command))
+    application.add_handler(CommandHandler("newquote", newquote_command))
+    application.add_handler(CommandHandler("cancelnewquote", cancel_newquote_command))
+    application.add_handler(CommandHandler("override", override_quote_command))
+    application.add_handler(CommandHandler("approvequote", approve_customer_quote_command))
+    application.add_handler(CommandHandler("rejectquote", reject_customer_quote_command))
+
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            on_text
+        )
     )
-)
-
-app.add_handler(
-    MessageHandler(
-        filters.VOICE,
-        on_voice
+    application.add_handler(
+        MessageHandler(
+            filters.VOICE,
+            on_voice
+        )
     )
-)
-
-app.add_handler(
-    MessageHandler(
-        filters.PHOTO,
-        on_photo
+    application.add_handler(
+        MessageHandler(
+            filters.PHOTO,
+            on_photo
+        )
     )
-)
+
+    return application
 
 
 if __name__ == "__main__":
 
     print("FACTORYMATE TELEGRAM BOT STARTING...")
 
-    app.run_polling()
+    bot_app = build_application()
+    bot_app.run_polling()
