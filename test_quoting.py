@@ -15,6 +15,11 @@ from quoting.calculator import (
     format_inr,
     quantize_money,
 )
+from quoting.extractor import (
+    extract_job_details,
+    format_extracted_job_confirmation,
+    validate_job_extraction,
+)
 from quoting.settings import (
     BelowCostOverrideError,
     approve_customer_quote,
@@ -562,3 +567,81 @@ def test_database_migration_backs_up_copy_is_idempotent_and_preserves_rows(tmp_p
     database.initialize_database()
     backups_after = list(tmp_path.glob("assistant_copy_before_quoting_migration_*.db"))
     assert len(backups_after) == 1
+
+
+def test_extractor_strict_json_null_missing_and_never_invents_numbers():
+    """Gemini extractor preserves nulls for missing fields and formats confirmation."""
+
+    def fake_gemini(prompt):
+        return (
+            '{"material": "Mild Steel Sheet", "quantity_kg": 100, '
+            '"size_or_specs": "2mm bracket", "hours_estimate": null, "deadline": "Friday"}'
+        )
+
+    res = extract_job_details("100 kg MS sheet 2mm bracket due Friday", gemini_call=fake_gemini)
+    assert res["success"] is True
+    assert res["fallback_to_manual"] is False
+    assert res["attempts"] == 1
+    assert res["fields"]["material"] == "Mild Steel Sheet"
+    assert res["fields"]["quantity_kg"] == Decimal("100")
+    assert res["fields"]["size_or_specs"] == "2mm bracket"
+    assert res["fields"]["hours_estimate"] is None
+    assert res["fields"]["deadline"] == "Friday"
+    assert "hours_estimate" in res["missing_fields"]
+
+    summary = format_extracted_job_confirmation(res["fields"])
+    assert "Missing (null" in summary
+    assert "Estimated Hours" in summary
+
+
+def test_extractor_retries_once_on_malformed_output_then_succeeds():
+    """On malformed JSON/schema, extractor retries exactly once before succeeding."""
+
+    calls = []
+
+    def flaky_gemini(prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            return "not json at all {bad"
+        return (
+            '```json\n'
+            '{"material": "Aluminium 6061", "quantity_kg": 50.5, '
+            '"size_or_specs": "5mm", "hours_estimate": 6, "deadline": null}\n'
+            '```'
+        )
+
+    res = extract_job_details("Aluminium 6061 50.5kg 5mm 6 hours", gemini_call=flaky_gemini)
+    assert len(calls) == 2
+    assert res["success"] is True
+    assert res["fallback_to_manual"] is False
+    assert res["attempts"] == 2
+    assert res["fields"]["quantity_kg"] == Decimal("50.5")
+    assert res["fields"]["hours_estimate"] == Decimal("6")
+    assert "previous response was malformed" in calls[1].lower()
+
+
+def test_extractor_falls_back_to_manual_on_repeated_malformed_or_schema_errors():
+    """Two malformed/schema-invalid responses fall back to manual entry with all nulls."""
+
+    calls = []
+
+    def bad_schema_gemini(prompt):
+        calls.append(prompt)
+        # Missing keys / extra invented key
+        return '{"material": "Steel", "quantity_kg": 100, "extra_key": 999}'
+
+    res = extract_job_details("Steel 100kg", gemini_call=bad_schema_gemini)
+    assert len(calls) == 2
+    assert res["success"] is False
+    assert res["fallback_to_manual"] is True
+    assert res["attempts"] == 2
+    assert all(v is None for v in res["fields"].values())
+
+    with pytest.raises(ValueError):
+        validate_job_extraction({
+            "material": "Steel",
+            "quantity_kg": -10,
+            "size_or_specs": None,
+            "hours_estimate": 4,
+            "deadline": None,
+        })
