@@ -176,16 +176,28 @@ def quotation_details(
 @app.get("/api/v1/cost-comparison")
 def cost_comparison(
     material: str = Query(..., min_length=1, max_length=100),
+    specifications: str = Query(None, max_length=100),
     api_key=Depends(verify_api_key),
 ):
-    results = get_supplier_cost_comparison(material)
+    try:
+        results = get_supplier_cost_comparison(
+            material,
+            specifications=specifications,
+        )
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
 
     return {
         "material": material,
+        "specifications": specifications,
         "count": len(results),
         "ranking_rule": (
-            "Only complete quotations with known transport "
-            "and valid GST details from registered suppliers are ranked."
+            "Only complete, compatible quotations with known transport "
+            "and valid GST details from registered suppliers are ranked "
+            "by effective_cost_per_kg ascending (estimated_total tie-breaker)."
         ),
         "results": results,
     }

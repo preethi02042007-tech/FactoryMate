@@ -20,14 +20,18 @@ def compare_suppliers():
         print("Material name cannot be empty.")
         return
 
-    results = get_supplier_cost_comparison(material)
+    try:
+        results = get_supplier_cost_comparison(material)
+    except ValueError as error:
+        print("\nComparison blocked:", error)
+        return
 
     if not results:
 
         print("\nNo registered supplier quotations found.")
         return
 
-    print("\nSUPPLIER COST RANKING")
+    print("\nSUPPLIER COST RANKING (BY EFFECTIVE COST PER KG)")
     print("Material:", material)
 
     print("\nNOTE: ESTIMATED COSTS BASED ON SAVED QUOTATIONS")
@@ -51,6 +55,11 @@ def compare_suppliers():
         print(
             "Estimated total: ₹"
             + str(item["estimated_total"])
+        )
+
+        print(
+            "Effective cost per kg: ₹"
+            + str(item["effective_cost_per_kg"]) + "/kg"
         )
 
         if item["gst_status"] in (

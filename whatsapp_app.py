@@ -36,6 +36,8 @@ from supplier_service import (
 from quotation_service import (
     save_quotation,
     complete_whatsapp_quotation,
+    update_incomplete_whatsapp_quotation_details,
+    get_quotation_by_id,
     get_quotation_by_source_message_id,
 )
 
@@ -264,21 +266,21 @@ def parse_completion_message(message_text):
         "transport": None
     }
 
-    gst_match = re.search(
-        r"\bgst\s*[:=-]?\s*(included|incl|extra|additional|excluded)\b",
-        message_text,
-        re.IGNORECASE
-    )
+    included_patterns = [
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?(?:included|incl)\b",
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:included|incl)\b",
+        r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:included|incl)\b",
+    ]
+    extra_patterns = [
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+        r"\bgst\s*[:=-]?\s*(?:is\s*)?\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+        r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+    ]
 
-    if gst_match:
-
-        value = gst_match.group(1).lower()
-
-        result["gst"] = (
-            "Included"
-            if value in ("included", "incl")
-            else "Extra"
-        )
+    if any(re.search(p, message_text, re.IGNORECASE) for p in included_patterns):
+        result["gst"] = "Included"
+    elif any(re.search(p, message_text, re.IGNORECASE) for p in extra_patterns):
+        result["gst"] = "Extra"
 
     rate_match = re.search(
         r"\bgst\b[^\n]{0,35}?(\d+(?:\.\d+)?)\s*%",
@@ -287,9 +289,15 @@ def parse_completion_message(message_text):
     )
 
     if not rate_match:
-
         rate_match = re.search(
             r"(\d+(?:\.\d+)?)\s*%\s*gst\b",
+            message_text,
+            re.IGNORECASE
+        )
+
+    if not rate_match:
+        rate_match = re.search(
+            r"(?<!\d)(\d+(?:\.\d+)?)\s*%",
             message_text,
             re.IGNORECASE
         )
@@ -298,27 +306,22 @@ def parse_completion_message(message_text):
         result["gst_rate"] = float(rate_match.group(1))
 
     free_match = re.search(
-        r"\btransport\s*[:=-]?\s*(free|included|no\s*charge|nil)\b",
+        r"\btransport(?:\s+charges?)?\s*[:=-]?\s*(?:is\s*)?(?:free|included|no\s*charge|nil)\b",
         message_text,
         re.IGNORECASE
     )
 
     if free_match:
-
         result["transport"] = 0.0
-
     else:
-
         transport_match = re.search(
-            r"\btransport\s*[:=-]?\s*(\d+(?:\.\d+)?)",
+            r"\btransport(?:\s+charges?)?\s*[:=-]?\s*(?:is\s*)?(?:₹|rs\.?|rupees?)?\s*(\d+(?:\.\d+)?)\b",
             message_text,
             re.IGNORECASE
         )
 
         if transport_match:
-            result["transport"] = float(
-                transport_match.group(1)
-            )
+            result["transport"] = float(transport_match.group(1))
 
     return result
 
@@ -591,21 +594,85 @@ async def process_completion(
             "Please send the quotation details again."
         )
 
-    details = conversation_data.get(
-        "completion_details",
-        {
-            "gst": None,
-            "gst_rate": None,
-            "transport": None
-        }
-    )
+    details = conversation_data.get("completion_details")
+    if not details:
+        saved_quote = get_quotation_by_id(quotation_id)
+        if saved_quote:
+            details = get_completion_details_from_quotation(saved_quote)
+        else:
+            details = {
+                "gst": None,
+                "gst_rate": None,
+                "transport": None
+            }
 
     parsed = parse_completion_message(message_text)
 
-    for field in ("gst", "gst_rate", "transport"):
+    has_parsed_update = any(
+        parsed.get(field) is not None
+        for field in ("gst", "gst_rate", "transport")
+    )
 
-        if parsed.get(field) is not None:
-            details[field] = parsed[field]
+    if has_parsed_update:
+        try:
+            updated = update_incomplete_whatsapp_quotation_details(
+                quotation_id=quotation_id,
+                sender_id=sender_id,
+                gst=parsed.get("gst"),
+                gst_rate=parsed.get("gst_rate"),
+                transport=parsed.get("transport"),
+            )
+        except (ValueError, PermissionError) as error:
+            reset_whatsapp_conversation(sender_id)
+            return (
+                "COULD NOT COMPLETE QUOTATION\n\n"
+                + str(error)
+            )
+
+        updated_details = get_completion_details_from_quotation(updated)
+
+        if updated["status"] != "COMPLETE":
+            save_whatsapp_conversation(
+                sender_id,
+                "COMPLETING_QUOTE",
+                {
+                    "quotation_id": quotation_id,
+                    "completion_details": updated_details,
+                }
+            )
+            remaining = json.loads(updated.get("missing_fields") or "[]")
+            remaining_lines = "\n- ".join(remaining) if remaining else "Remaining required details"
+            return (
+                "QUOTATION COMPLETION IN PROGRESS\n\n"
+                "Please provide the remaining details:\n- "
+                + remaining_lines
+                + "\n\nExample: GST: Extra 18%, Transport: 1200"
+            )
+
+        reply = (
+            "QUOTATION COMPLETED SUCCESSFULLY\n\n"
+            + "Quotation ID: " + str(updated["id"]) + "\n"
+            + "Material: " + str(updated["material"]) + "\n"
+            + "GST: " + str(updated["gst"]) + "\n"
+            + "GST rate: " + str(updated["gst_rate"]) + "\n"
+            + "Transport: " + str(updated["transport"]) + "\n"
+            + "Status: " + str(updated["status"]) + "\n\n"
+            + "The existing quotation was updated. "
+            "No duplicate was created."
+        )
+
+        save_whatsapp_conversation(
+            sender_id,
+            "COMPLETING_QUOTE",
+            {
+                "quotation_id": quotation_id,
+                "completion_details": updated_details,
+                "completion_finished": True,
+                "response_text": reply
+            }
+        )
+
+        return reply
 
     missing = []
 
@@ -621,67 +688,21 @@ async def process_completion(
     if details.get("transport") is None:
         missing.append("Transport amount (enter 0 if free)")
 
-    if missing:
-
-        save_whatsapp_conversation(
-            sender_id,
-            "COMPLETING_QUOTE",
-            {
-                "quotation_id": quotation_id,
-                "completion_details": details
-            }
-        )
-
-        return (
-            "QUOTATION COMPLETION IN PROGRESS\n\n"
-            "Please provide the remaining details:\n- "
-            + "\n- ".join(missing)
-            + "\n\nExample: GST: Extra 18%, Transport: 1200"
-        )
-
-    try:
-
-        updated = complete_whatsapp_quotation(
-            quotation_id=quotation_id,
-            sender_id=sender_id,
-            gst=details["gst"],
-            gst_rate=details.get("gst_rate"),
-            transport=details["transport"]
-        )
-
-    except (ValueError, PermissionError) as error:
-
-        reset_whatsapp_conversation(sender_id)
-
-        return (
-            "COULD NOT COMPLETE QUOTATION\n\n"
-            + str(error)
-        )
-
-    reply = (
-        "QUOTATION COMPLETED SUCCESSFULLY\n\n"
-        + "Quotation ID: " + str(updated["id"]) + "\n"
-        + "Material: " + str(updated["material"]) + "\n"
-        + "GST: " + str(updated["gst"]) + "\n"
-        + "GST rate: " + str(updated["gst_rate"]) + "\n"
-        + "Transport: " + str(updated["transport"]) + "\n"
-        + "Status: " + str(updated["status"]) + "\n\n"
-        + "The existing quotation was updated. "
-        "No duplicate was created."
-    )
-
     save_whatsapp_conversation(
         sender_id,
         "COMPLETING_QUOTE",
         {
             "quotation_id": quotation_id,
-            "completion_details": details,
-            "completion_finished": True,
-            "response_text": reply
+            "completion_details": details
         }
     )
 
-    return reply
+    return (
+        "QUOTATION COMPLETION IN PROGRESS\n\n"
+        "Please provide the remaining details:\n- "
+        + "\n- ".join(missing or ["GST status and transport charges"])
+        + "\n\nExample: GST: Extra 18%, Transport: 1200"
+    )
 
 
 # ============================================================
@@ -760,12 +781,14 @@ async def process_new_quotation(
         "quantity_kg",
         "price_per_kg",
         "gst_rate",
-        "transport",
-        "transport_status"
+        "transport"
     ]:
 
         if new_quote.get(field) is not None:
             combined_quote[field] = new_quote[field]
+
+    if new_quote.get("transport_status") not in (None, "UNKNOWN"):
+        combined_quote["transport_status"] = new_quote["transport_status"]
 
     if new_quote.get("gst") not in (None, "Unknown"):
 

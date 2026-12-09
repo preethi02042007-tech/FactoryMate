@@ -3,7 +3,9 @@ from supplier_service import (
     register_supplier,
     get_all_suppliers,
     search_supplier_by_phone,
-    link_telegram_account
+    link_telegram_account,
+    validate_telegram_link,
+    mask_telegram_id,
 )
 
 
@@ -56,7 +58,7 @@ def view_all_suppliers():
         print("Phone:", supplier["phone_number"])
 
         telegram_status = (
-            "Yes"
+            f"Yes ({mask_telegram_id(supplier['telegram_chat_id'])})"
             if supplier["telegram_chat_id"]
             else "No"
         )
@@ -81,7 +83,7 @@ def search_supplier():
         print("Contact:", supplier["supplier_name"])
         print("Company:", supplier["company_name"])
         print("Phone:", supplier["phone_number"])
-        print("Telegram ID:", supplier["telegram_chat_id"])
+        print("Telegram ID:", mask_telegram_id(supplier["telegram_chat_id"]))
 
     else:
 
@@ -119,9 +121,24 @@ def link_telegram():
             input("Enter Telegram account ID: ").strip()
         )
 
-        link_telegram_account(
+        supplier, validated_chat_id = validate_telegram_link(
             supplier_id,
             chat_id
+        )
+
+        print(
+            f"\nConfirm linking supplier #{supplier['id']} "
+            f"({supplier['company_name'] or supplier['supplier_name']}) "
+            f"to Telegram {mask_telegram_id(validated_chat_id)}? (yes/no)"
+        )
+        confirm = input("Confirm: ").strip().lower()
+        if confirm not in ("y", "yes"):
+            print("\nTelegram linking cancelled.")
+            return
+
+        link_telegram_account(
+            supplier_id,
+            validated_chat_id
         )
 
         print("\nTELEGRAM ACCOUNT LINKED SUCCESSFULLY")

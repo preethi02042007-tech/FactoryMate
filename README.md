@@ -242,29 +242,54 @@ FactoryMate is designed with safeguards for procurement workflows.
 
 Application-level retry handling does not guarantee exactly-once delivery by an external messaging provider.
 
-## 9. Testing
+## 9. Running and Testing
 
-The project includes backend and feature-specific testing scripts.
+### Running the Telegram Bot
 
-| Test file                   | Purpose                                           |
-| --------------------------- | ------------------------------------------------- |
-| `test_backend.py`           | Backend integration testing                       |
-| `test_incomplete_quotes.py` | Incomplete quotation and cost calculation testing |
-| `test_whatsapp_retry.py`    | WhatsApp retry and event-processing testing       |
-| `test_gemini_audio.py`      | Gemini audio processing experiment                |
-| `test_gemini_photo.py`      | Gemini image processing experiment                |
+Ensure `.env` contains `TELEGRAM_TOKEN`, `GEMINI_API_KEY`, and `FACTORYMATE_OWNER_TELEGRAM_ID` (loaded automatically on startup via `python-dotenv`).
 
-Previously completed tests include:
+```powershell
+.\venv\Scripts\python.exe bot.py
+```
 
-- Backend integration checks.
-- Incomplete quotation handling.
-- Exclusion of incomplete quotations from final ranking.
-- Landed cost calculation.
-- WhatsApp application-level retry handling.
+### Running the Read-Only Procurement API
 
-Audio and photo processing scripts are included for testing their respective workflows.
+Ensure `FACTORYMATE_API_KEY` is configured in `.env`.
 
-Test results should be rerun against the latest code before claiming a complete passing test suite.
+```powershell
+.\venv\Scripts\uvicorn.exe factorymate_api:app --host 127.0.0.1 --port 8001
+```
+
+### Running Tests
+
+The project includes automated tests and feature-specific verification scripts (isolated temporary databases are used so `assistant.db` is not altered):
+
+| Test file                   | Purpose                                                     |
+| --------------------------- | ----------------------------------------------------------- |
+| `test_mvp_features.py`      | Pytest suite for Auto-RFQ, Quote Reader, Cost Comparison, Price Memory, Owner Approval Gate, and FastAPI auth |
+| `test_incomplete_quotes.py` | Incomplete quotation and landed-cost calculation testing    |
+| `test_whatsapp_retry.py`    | WhatsApp retry and event-processing testing                 |
+| `test_backend.py`           | Read/integration smoke check against backend services       |
+| `test_gemini_audio.py`      | Gemini audio processing experiment                          |
+| `test_gemini_photo.py`      | Gemini image processing experiment                          |
+
+Exact commands to run the test suite:
+
+```powershell
+.\venv\Scripts\python.exe -m pytest -v
+.\venv\Scripts\python.exe test_incomplete_quotes.py
+.\venv\Scripts\python.exe test_whatsapp_retry.py
+.\venv\Scripts\python.exe test_backend.py
+```
+
+Previously completed and verified tests include:
+
+- MVP pytest suite (`test_mvp_features.py` — 32 unit/mocked tests covering Auto-RFQ concurrency, retry & quotation linkage, Quote Reader text/follow-up/mocked voice & photo, Landed-Cost Comparison by `effective_cost_per_kg` & compatibility, Price Memory normalization & private owner alerts, Owner Approval Gate, Supplier separation/masking/onboarding, WhatsApp completion parity & retry, and FastAPI auth/read-only behavior).
+- Backend integration checks (`test_backend.py`).
+- Incomplete quotation handling and landed-cost calculation (`test_incomplete_quotes.py`).
+- WhatsApp application-level retry handling (`test_whatsapp_retry.py`, simulated delivery).
+
+Live Telegram multi-supplier RFQ delivery, live Telegram owner approval, live Gemini API extraction (`test_gemini_audio.py`, `test_gemini_photo.py`), and live Meta WhatsApp delivery are not claimed as live-verified from mocked unit tests.
 
 ## 10. Sample Calculation
 
@@ -272,27 +297,32 @@ Test results should be rerun against the latest code before claiming a complete 
 
 Suppose a supplier quotes:
 
-| Particular        | Amount |
-| ----------------- | -----: |
-| Material quantity | 100 kg |
-| Rate per kg       |    ₹62 |
-| Material cost     | ₹6,200 |
-| Transportation    |   ₹900 |
-| Subtotal          | ₹7,100 |
-| GST at 18%        | ₹1,278 |
-| Final landed cost | ₹8,378 |
+| Particular                | Amount (Current Backend Formula) |
+| ------------------------- | -------------------------------: |
+| Material quantity         |                           100 kg |
+| Rate per kg               |                              ₹62 |
+| Material cost             |                           ₹6,200 |
+| GST at 18% (on material)  |                           ₹1,116 |
+| Transportation            |                             ₹900 |
+| Final landed cost         |                           ₹8,216 |
+| Effective cost per kg     |                        ₹82.16/kg |
 
-Formula:
+Current `cost_service.py` formula (freight GST excluded):
 
 ```text
 Material Cost = Quantity × Unit Rate
 
-Subtotal = Material Cost + Transportation
+GST Amount = Material Cost × (GST Rate / 100)   [if GST is Extra; 0 if Included]
 
-Final Cost = Subtotal + GST
+Final Landed Cost = Material Cost + Transport + GST Amount
+
+Effective Cost per kg = Final Landed Cost / Quantity
 ```
 
-The example assumes GST applies to the material and transportation subtotal. Actual tax treatment must be validated for the transaction.
+**Costing Policy Note (GST on Transport):**
+The backend (`cost_service.py` and `test_incomplete_quotes.py`) intentionally calculates GST on `Material Cost` only (`₹8,216` in the example above). If a supplier or Goods Transport Agency (GTA) charges GST on transportation as part of a composite supply (`Subtotal = ₹7,100`, `GST at 18% = ₹1,278`, `Total = ₹8,378`), the final tax amount differs. Actual tax treatment on freight must be validated against the supplier's tax invoice before finalizing a purchase.
+
+Suppliers are ranked by **effective cost per kg** ascending, using **estimated total cost** as the tie-breaker, and only compatible materials, grades/specifications, and units are compared.
 
 These figures are illustrative and are not measured customer savings.
 
@@ -313,21 +343,20 @@ FactoryMate does not independently award supplier contracts, place purchases or 
 
 ## 12. Current Development Status
 
-| Module                        | Status                              |
-| ----------------------------- | ----------------------------------- |
-| Supplier directory            | Implemented                         |
-| Quotation management          | Implemented                         |
-| Cost calculation              | Implemented                         |
-| Supplier comparison           | Implemented                         |
-| Price history                 | Implemented                         |
-| Supplier reliability          | Implemented                         |
-| Incomplete quotation handling | Implemented                         |
-| Telegram bot                  | Implemented                         |
-| Gemini audio processing       | Integrated / experimental testing   |
-| Gemini image processing       | Integrated / experimental testing   |
-| WhatsApp adapter              | Implemented                         |
-| WhatsApp live delivery        | Blocked by Meta account restriction |
-| WhatsApp mock mode            | Available                           |
+| Module                           | Status                                                                 |
+| -------------------------------- | ---------------------------------------------------------------------- |
+| Supplier directory & onboarding  | Implemented & unit-tested (CLI + `/registersupplier`, `/linksupplier`; Telegram IDs masked) |
+| Auto-RFQ (draft, preview, send, retry, linkage) | Implemented & unit-tested (live multi-supplier delivery pending 2nd real Telegram-linked supplier) |
+| Quotation management & follow-up | Implemented & unit-tested (live Telegram re-test pending for auto follow-up) |
+| Quote Reader (text/voice/photo)  | Text unit-tested; voice & photo mocked-tested (live Gemini calls require `GEMINI_API_KEY` verification) |
+| Landed-cost comparison (`/kg` & compatibility) | Implemented & unit-tested (single genuine supplier in current `assistant.db`) |
+| Price Memory & private alerts    | Implemented & unit-tested (alias-normalized; live owner alert test pending 2nd supplier) |
+| Owner Approval Gate              | Implemented & unit-tested (enriched with real terms & reliability; live Telegram test pending) |
+| Procurement API (read-only)      | Implemented & tested via `TestClient` (`X-API-Key` auth)               |
+| Supplier reliability & terms     | CLI implemented (`0` rows in `assistant.db`); surfaced in owner proposals |
+| WhatsApp adapter & retry ledger  | Implemented & tested in mock mode (completion parity aligned)          |
+| WhatsApp-first live intake       | Postponed / blocked by Meta account restriction (`131031`)             |
+| Buyer-side & Phase 2/3 features  | Planned (see `FACTORYMATE_ROADMAP.md`)                                 |
 
 ## 13. Future Roadmap
 

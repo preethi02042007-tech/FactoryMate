@@ -16,22 +16,82 @@ MATERIAL_ALIASES = {
         "mild steel"
     ],
     "stainless steel": [
+        "stainless steel sheet",
         "stainless steel",
         "ss sheet",
-        "ss sheets",
-        "stainless steel sheet"
+        "ss sheets"
     ],
     "aluminium": [
-        "aluminium",
-        "aluminum",
         "aluminium sheet",
-        "aluminum sheet"
+        "aluminum sheet",
+        "aluminium",
+        "aluminum"
     ],
     "copper": [
-        "copper",
-        "copper sheet"
+        "copper sheet",
+        "copper"
     ]
 }
+
+
+def normalize_material_key(material_text):
+    """Map material names and aliases to a canonical lowercase key without mixing distinct alloys."""
+
+    if not material_text or not str(material_text).strip():
+        return ""
+
+    text = str(material_text).strip().lower()
+    for standard_name, aliases in MATERIAL_ALIASES.items():
+        if text == standard_name:
+            return standard_name
+        for alias in sorted(aliases, key=len, reverse=True):
+            if re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", text):
+                return standard_name
+    return text
+
+
+def extract_material_spec_tokens(text):
+    """Extract explicit thickness, gauge, and grade tokens for compatibility checks."""
+
+    if not text or not str(text).strip():
+        return frozenset()
+
+    lowered = str(text).lower()
+    tokens = set()
+
+    for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*(mm|cm|inch|gauge|swg)\b", lowered):
+        tokens.add(f"{m.group(1)}{m.group(2)}")
+
+    for m in re.finditer(r"\b(?:ss\s*)?(304|316|202|430)\b", lowered):
+        tokens.add(m.group(1))
+
+    for m in re.finditer(r"\b(is\s*2062|e\s*250|e\s*350|6061|6063)\b", lowered):
+        tokens.add(re.sub(r"\s+", "", m.group(1)))
+
+    for m in re.finditer(r"\bgrade\s*[-:]?\s*([a-z0-9]+)\b", lowered):
+        tokens.add(f"grade:{m.group(1)}")
+
+    return frozenset(tokens)
+
+
+def has_non_kg_unit_mismatch(original_message, quantity_kg):
+    """Return True when a quotation uses a non-kg unit without kg pricing/quantity."""
+
+    if quantity_kg is None or float(quantity_kg) <= 0:
+        return True
+
+    if not original_message or not str(original_message).strip():
+        return False
+
+    text = str(original_message).lower()
+    has_kg = bool(re.search(r"(?:per\s*|/\s*|^\s*|\b\d+\s*)(?:kg|kgs|kilograms?)\b", text))
+    has_other_unit = bool(
+        re.search(
+            r"(?:per\s*|/\s*|\b\d+(?:\.\d+)?\s*)(?:pcs?|pieces?|nos?|units?|tons?|tonnes?|quintals?|sheets?|meters?|metres?|liters?|litres?)\b",
+            text,
+        )
+    )
+    return has_other_unit and not has_kg
 
 
 def extract_quote(supplier_name, message):
@@ -130,13 +190,13 @@ def extract_quote(supplier_name, message):
 
     included_patterns = [
         r"gst\s*[:=-]?\s*(?:is\s*)?(?:included|incl)\b",
-        r"gst\s+\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:included|incl)\b",
+        r"gst\s*[:=-]?\s*(?:is\s*)?\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:included|incl)\b",
         r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:included|incl)\b"
     ]
 
     extra_patterns = [
         r"gst\s*[:=-]?\s*(?:is\s*)?(?:extra|additional|excluded)\b",
-        r"gst\s+\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:extra|additional|excluded)\b",
+        r"gst\s*[:=-]?\s*(?:is\s*)?\d+(?:\.\d+)?\s*%\s*(?:is\s*)?(?:extra|additional|excluded)\b",
         r"\d+(?:\.\d+)?\s*%\s*gst\s*(?:is\s*)?(?:extra|additional|excluded)\b"
     ]
 

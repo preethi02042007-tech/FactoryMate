@@ -1,7 +1,9 @@
 
 import json
+import re
 
 from database import get_connection
+from quote_parser import MATERIAL_ALIASES
 
 
 # ============================================================
@@ -70,6 +72,160 @@ def _get_missing_fields(gst, gst_rate, transport, transport_status):
 
 
 # ============================================================
+# RFQ LINKAGE HELPERS
+# ============================================================
+
+
+def _normalize_material_key(material_text):
+    """Normalize material names using known aliases for safe exact matching."""
+
+    if not material_text or not str(material_text).strip():
+        return ""
+
+    text = str(material_text).strip().lower()
+    for standard_name, aliases in MATERIAL_ALIASES.items():
+        if text == standard_name:
+            return standard_name
+        for alias in aliases:
+            if re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", text):
+                return standard_name
+    return text
+
+
+def _materials_match(rfq_material, quoted_material):
+    """Return True when RFQ and quotation refer to the same normalized material."""
+
+    rfq_key = _normalize_material_key(rfq_material)
+    quote_key = _normalize_material_key(quoted_material)
+    return bool(rfq_key and quote_key and rfq_key == quote_key)
+
+
+def _validate_explicit_rfq_linkage(connection, rfq_id, supplier_id, material=None):
+    """Validate that supplier_id is eligible and received a SENT delivery for rfq_id."""
+
+    if supplier_id is None:
+        raise PermissionError("Unregistered suppliers cannot link quotations to an RFQ.")
+
+    supplier_row = connection.execute(
+        "SELECT id, telegram_chat_id FROM suppliers WHERE id = ?",
+        (supplier_id,),
+    ).fetchone()
+    if not supplier_row:
+        raise ValueError("Registered supplier not found.")
+
+    rfq_row = connection.execute(
+        "SELECT * FROM rfqs WHERE id = ?",
+        (rfq_id,),
+    ).fetchone()
+    if not rfq_row:
+        raise ValueError(f"RFQ #{rfq_id} was not found.")
+
+    if rfq_row["status"] not in ("SENT", "PARTIAL_FAILURE"):
+        raise ValueError(
+            f"RFQ #{rfq_id} is not open for supplier replies (status: {rfq_row['status']})."
+        )
+
+    if (
+        supplier_row["telegram_chat_id"] is not None
+        and rfq_row["owner_telegram_id"] is not None
+        and int(supplier_row["telegram_chat_id"]) == int(rfq_row["owner_telegram_id"])
+    ):
+        raise PermissionError("Owner account cannot link a quotation to its own RFQ.")
+
+    delivery_row = connection.execute(
+        """
+        SELECT id FROM rfq_deliveries
+        WHERE rfq_id = ?
+          AND supplier_id = ?
+          AND delivery_status = 'SENT'
+        LIMIT 1
+        """,
+        (rfq_id, supplier_id),
+    ).fetchone()
+    if not delivery_row:
+        raise PermissionError(
+            f"Supplier #{supplier_id} has no SENT delivery record for RFQ #{rfq_id}."
+        )
+
+    if material and not _materials_match(rfq_row["material"], material):
+        raise ValueError(
+            f"Quotation material '{material}' does not match RFQ #{rfq_id} material '{rfq_row['material']}'."
+        )
+
+    return dict(rfq_row)
+
+
+def resolve_rfq_for_quotation(supplier_id, material=None, message_text=None):
+    """Safely resolve a single unambiguous RFQ ID for an incoming supplier quotation.
+
+    - Validates explicit 'RFQ #id' references against delivery & ownership records.
+    - Leaves rfq_id as None if multiple RFQs match or if any check is ambiguous/invalid.
+    """
+
+    if supplier_id is None:
+        return None
+
+    text = str(message_text or "")
+    explicit_ids = [
+        int(match)
+        for match in re.findall(r"\brfq\s*(?:#|:|-)?\s*(\d+)\b", text, re.IGNORECASE)
+    ]
+    unique_explicit_ids = list(dict.fromkeys(explicit_ids))
+
+    connection = get_connection()
+    try:
+        if unique_explicit_ids:
+            if len(unique_explicit_ids) > 1:
+                return None
+
+            candidate_id = unique_explicit_ids[0]
+            try:
+                _validate_explicit_rfq_linkage(
+                    connection,
+                    candidate_id,
+                    supplier_id,
+                    material=material,
+                )
+                return candidate_id
+            except (ValueError, PermissionError):
+                return None
+
+        if not material or not str(material).strip():
+            return None
+
+        rows = connection.execute(
+            """
+            SELECT DISTINCT r.id, r.material, r.owner_telegram_id, s.telegram_chat_id
+            FROM rfqs r
+            JOIN rfq_deliveries d
+                ON d.rfq_id = r.id
+            JOIN suppliers s
+                ON s.id = d.supplier_id
+            WHERE d.supplier_id = ?
+              AND d.delivery_status = 'SENT'
+              AND r.status IN ('SENT', 'PARTIAL_FAILURE')
+            ORDER BY r.id DESC
+            """,
+            (supplier_id,),
+        ).fetchall()
+
+        matching_ids = []
+        for row in rows:
+            if (
+                row["telegram_chat_id"] is not None
+                and row["owner_telegram_id"] is not None
+                and int(row["telegram_chat_id"]) == int(row["owner_telegram_id"])
+            ):
+                continue
+            if _materials_match(row["material"], material):
+                matching_ids.append(row["id"])
+
+        return matching_ids[0] if len(matching_ids) == 1 else None
+    finally:
+        connection.close()
+
+
+# ============================================================
 # SAVE QUOTATION
 # ============================================================
 
@@ -89,7 +245,8 @@ def save_quotation(
     transport_status=None,
     source_channel="telegram",
     sender_id=None,
-    source_message_id=None
+    source_message_id=None,
+    rfq_id=None
 ):
     """
     Save a complete or incomplete supplier quotation.
@@ -197,6 +354,15 @@ def save_quotation(
             if registered:
                 supplier_id = registered["id"]
 
+        if rfq_id is not None:
+            rfq_id = int(rfq_id)
+            _validate_explicit_rfq_linkage(
+                connection,
+                rfq_id,
+                supplier_id,
+                material=material,
+            )
+
         # INSERT QUOTATION
         #
         # The partial unique index on
@@ -221,9 +387,10 @@ def save_quotation(
                 transport_status,
                 source_channel,
                 sender_id,
-                source_message_id
+                source_message_id,
+                rfq_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
             ON CONFLICT(source_channel, source_message_id)
             WHERE source_message_id IS NOT NULL
@@ -246,7 +413,8 @@ def save_quotation(
                 transport_status,
                 source_channel,
                 str(sender_id) if sender_id is not None else None,
-                source_message_id
+                source_message_id,
+                rfq_id
             )
         )
 
@@ -350,8 +518,186 @@ def get_quotation_by_source_message_id(
 
 
 # ============================================================
-# COMPLETE TELEGRAM QUOTATION
+# COMPLETE OR PARTIALLY UPDATE TELEGRAM QUOTATION
 # ============================================================
+
+
+def _update_incomplete_quotation_row(
+    quotation_id,
+    channel,
+    owner_column,
+    owner_value,
+    gst=None,
+    gst_rate=None,
+    transport=None,
+):
+    """Shared incremental updater for incomplete Telegram or WhatsApp quotations."""
+
+    if channel not in ("telegram", "whatsapp") or owner_column not in ("telegram_chat_id", "sender_id"):
+        raise ValueError("Unsupported quotation channel.")
+
+    connection = get_connection()
+
+    try:
+
+        quotation = connection.execute(
+            """
+            SELECT *
+            FROM quotations
+            WHERE id = ?
+            """,
+            (quotation_id,)
+        ).fetchone()
+
+        if not quotation:
+            raise ValueError("Quotation was not found.")
+
+        if quotation["source_channel"] != channel:
+            raise PermissionError(
+                f"This is not a {channel.title()} quotation."
+            )
+
+        stored_owner = quotation[owner_column]
+        if channel == "whatsapp":
+            authorized = stored_owner is not None and str(stored_owner) == str(owner_value)
+        else:
+            authorized = stored_owner == owner_value
+
+        if not authorized:
+            raise PermissionError(
+                "You are not authorized to update this quotation."
+            )
+
+        if quotation["status"] != "INCOMPLETE":
+            raise ValueError(
+                "Only incomplete quotations can be updated."
+            )
+
+        incoming_gst = (
+            str(gst).strip().title()
+            if gst is not None and str(gst).strip()
+            else None
+        )
+        merged_gst = (
+            incoming_gst
+            if incoming_gst in ("Included", "Extra")
+            else quotation["gst"]
+        )
+        merged_gst_rate = (
+            gst_rate
+            if gst_rate is not None
+            else quotation["gst_rate"]
+        )
+        merged_transport = (
+            transport
+            if transport is not None
+            else quotation["transport"]
+        )
+
+        merged_gst, merged_gst_rate = _validate_gst(
+            merged_gst,
+            merged_gst_rate
+        )
+        merged_transport, merged_transport_status = _validate_transport(
+            merged_transport,
+            quotation["transport_status"]
+        )
+
+        missing_fields = _get_missing_fields(
+            merged_gst,
+            merged_gst_rate,
+            merged_transport,
+            merged_transport_status
+        )
+
+        status = "COMPLETE" if not missing_fields else "INCOMPLETE"
+
+        connection.execute(
+            f"""
+            UPDATE quotations
+            SET
+                gst = ?,
+                gst_rate = ?,
+                transport = ?,
+                transport_status = ?,
+                status = ?,
+                missing_fields = ?
+            WHERE id = ?
+            AND {owner_column} = ?
+            AND source_channel = ?
+            AND status = 'INCOMPLETE'
+            """,
+            (
+                merged_gst,
+                merged_gst_rate,
+                merged_transport,
+                merged_transport_status,
+                status,
+                json.dumps(missing_fields),
+                quotation_id,
+                str(owner_value) if channel == "whatsapp" else owner_value,
+                channel,
+            )
+        )
+
+        connection.commit()
+
+        updated = connection.execute(
+            """
+            SELECT *
+            FROM quotations
+            WHERE id = ?
+            """,
+            (quotation_id,)
+        ).fetchone()
+
+        return dict(updated) if updated else None
+
+    finally:
+        connection.close()
+
+
+def update_incomplete_quotation_details(
+    quotation_id,
+    telegram_chat_id,
+    gst=None,
+    gst_rate=None,
+    transport=None
+):
+    """Incrementally update an incomplete Telegram quotation without creating duplicates."""
+
+    return _update_incomplete_quotation_row(
+        quotation_id=quotation_id,
+        channel="telegram",
+        owner_column="telegram_chat_id",
+        owner_value=telegram_chat_id,
+        gst=gst,
+        gst_rate=gst_rate,
+        transport=transport,
+    )
+
+
+def update_incomplete_whatsapp_quotation_details(
+    quotation_id,
+    sender_id,
+    gst=None,
+    gst_rate=None,
+    transport=None
+):
+    """Incrementally update an incomplete WhatsApp quotation without creating duplicates."""
+
+    if not sender_id:
+        raise ValueError("WhatsApp sender ID is required.")
+
+    return _update_incomplete_quotation_row(
+        quotation_id=quotation_id,
+        channel="whatsapp",
+        owner_column="sender_id",
+        owner_value=str(sender_id),
+        gst=gst,
+        gst_rate=gst_rate,
+        transport=transport,
+    )
 
 
 def complete_quotation(
