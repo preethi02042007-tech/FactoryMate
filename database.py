@@ -1,6 +1,7 @@
 
-import sqlite3
 import json
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -19,12 +20,79 @@ def get_connection():
     return connection
 
 
+QUOTING_TABLES = (
+    "owner_quote_settings",
+    "customer_quotes",
+    "quote_margin_overrides",
+)
+
+
+def backup_database_file(db_path=None, label="before_quoting"):
+    """Create and verify a SQLite backup copy before applying schema migrations."""
+
+    target = Path(db_path or DB_PATH)
+    if not target.exists() or target.stat().st_size == 0:
+        return None
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    backup_path = target.with_name(f"{target.stem}_{label}_{timestamp}{target.suffix}")
+
+    src_conn = sqlite3.connect(target, timeout=30)
+    dst_conn = sqlite3.connect(backup_path, timeout=30)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    if not backup_path.exists() or backup_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"Database backup verification failed for {backup_path}."
+        )
+
+    return backup_path
+
+
+def _backup_if_quoting_migration_needed(db_path=None):
+    """Back up an existing pre-quoting DB if any quoting table is missing."""
+
+    target = Path(db_path or DB_PATH)
+    if not target.exists() or target.stat().st_size == 0:
+        return None
+
+    probe_conn = sqlite3.connect(target, timeout=30)
+    try:
+        existing_tables = {
+            row[0]
+            for row in probe_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    finally:
+        probe_conn.close()
+
+    if not existing_tables or "suppliers" not in existing_tables:
+        return None
+
+    if all(table in existing_tables for table in QUOTING_TABLES):
+        return None
+
+    backup_path = backup_database_file(target, label="before_quoting_migration")
+    if backup_path is None or not Path(backup_path).exists():
+        raise RuntimeError(
+            "Required pre-migration database backup could not be verified."
+        )
+    return backup_path
+
+
 # ============================================================
 # DATABASE INITIALIZATION AND MIGRATIONS
 # ============================================================
 
 def initialize_database():
     """Create tables and safely migrate existing data."""
+
+    _backup_if_quoting_migration_needed(DB_PATH)
 
     with get_connection() as connection:
 
@@ -62,7 +130,8 @@ def initialize_database():
                 missing_fields TEXT,
                 transport_status TEXT,
                 source_channel TEXT NOT NULL DEFAULT 'telegram',
-                sender_id TEXT
+                sender_id TEXT,
+                rfq_id INTEGER
             )
         """)
 
@@ -91,6 +160,53 @@ def initialize_database():
                 notes TEXT,
                 recorded_at TEXT NOT NULL
                     DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # RFQS TABLE
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS rfqs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_telegram_id INTEGER NOT NULL,
+                material TEXT NOT NULL,
+                quantity TEXT NOT NULL,
+                specifications TEXT,
+                required_by_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'DRAFT',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at TEXT
+            )
+        """)
+
+        # RFQ DELIVERIES TABLE
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS rfq_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rfq_id INTEGER NOT NULL,
+                supplier_id INTEGER NOT NULL,
+                supplier_name TEXT NOT NULL,
+                telegram_chat_id INTEGER NOT NULL,
+                delivery_status TEXT NOT NULL,
+                error_message TEXT,
+                sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # PURCHASE APPROVAL DECISIONS TABLE
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS purchase_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quotation_id INTEGER,
+                rfq_id INTEGER,
+                proposed_by_chat_id INTEGER,
+                decision_status TEXT NOT NULL DEFAULT 'PENDING',
+                owner_telegram_id INTEGER,
+                decision_notes TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                decided_at TEXT
             )
         """)
 
@@ -286,6 +402,12 @@ def initialize_database():
                 ADD COLUMN source_message_id TEXT
             """)
 
+        if "rfq_id" not in quotation_columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN rfq_id INTEGER
+            """)
+
         connection.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS
             idx_quotations_channel_source_message
@@ -297,6 +419,12 @@ def initialize_database():
             CREATE INDEX IF NOT EXISTS
             idx_quotations_channel_sender
             ON quotations(source_channel, sender_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_quotations_rfq_id
+            ON quotations(rfq_id)
         """)
 
         # ----------------------------------------------------
@@ -360,6 +488,94 @@ def initialize_database():
                 json.dumps(missing),
                 row["id"]
             ))
+
+        # ----------------------------------------------------
+        # CUSTOMER QUOTING, SETTINGS & OVERRIDE AUDIT TABLES
+        # ----------------------------------------------------
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS owner_quote_settings (
+                owner_telegram_id INTEGER PRIMARY KEY,
+                hourly_rate TEXT NOT NULL DEFAULT '250.00',
+                power_cost_per_hour TEXT NOT NULL DEFAULT '60.00',
+                default_waste_pct TEXT NOT NULL DEFAULT '5.00',
+                default_rework_pct TEXT NOT NULL DEFAULT '2.00',
+                target_margin_pct TEXT NOT NULL DEFAULT '25.00',
+                min_margin_pct TEXT NOT NULL DEFAULT '15.00',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS customer_quotes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_telegram_id INTEGER NOT NULL,
+                customer_label TEXT,
+                material TEXT NOT NULL,
+                specifications TEXT,
+                quantity_kg TEXT NOT NULL,
+                hours_estimate TEXT NOT NULL,
+                deadline TEXT,
+                material_rate_per_kg TEXT NOT NULL,
+                rate_source TEXT,
+                rate_supplier TEXT,
+                rate_date TEXT,
+                rate_is_stale INTEGER NOT NULL DEFAULT 0,
+                hourly_rate TEXT NOT NULL,
+                power_cost_per_hour TEXT NOT NULL,
+                waste_pct TEXT NOT NULL,
+                rework_pct TEXT NOT NULL,
+                packing_cost TEXT NOT NULL DEFAULT '0.00',
+                transport_cost TEXT NOT NULL DEFAULT '0.00',
+                overhead_cost TEXT NOT NULL DEFAULT '0.00',
+                target_margin_pct TEXT NOT NULL,
+                min_margin_pct TEXT NOT NULL,
+                material_cost TEXT NOT NULL,
+                waste_cost TEXT NOT NULL,
+                labour_cost TEXT NOT NULL,
+                power_cost TEXT NOT NULL,
+                rework_cost TEXT NOT NULL,
+                total_cost TEXT NOT NULL,
+                suggested_price TEXT NOT NULL,
+                minimum_safe_price TEXT NOT NULL,
+                proposed_price TEXT,
+                actual_margin_pct TEXT,
+                shortfall TEXT,
+                loss_amount TEXT,
+                guardrail_status TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'DRAFT',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                decided_at TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS quote_margin_overrides (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quote_id INTEGER NOT NULL,
+                owner_telegram_id INTEGER NOT NULL,
+                price TEXT NOT NULL,
+                margin_pct TEXT,
+                shortfall TEXT NOT NULL,
+                loss_amount TEXT NOT NULL DEFAULT '0.00',
+                override_type TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (quote_id) REFERENCES customer_quotes(id)
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_customer_quotes_owner
+            ON customer_quotes(owner_telegram_id, status)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_quote_margin_overrides_quote
+            ON quote_margin_overrides(quote_id)
+        """)
 
         connection.commit()
 

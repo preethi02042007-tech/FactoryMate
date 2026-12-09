@@ -1,13 +1,30 @@
 """Unit and integration tests for FactoryMate Task 1 quoting system."""
 
+from datetime import datetime, timezone
 from decimal import Decimal
+import shutil
+import sqlite3
 import pytest
 
+import database
+from quotation_service import save_quotation
+from supplier_service import register_supplier
 from quoting.calculator import (
     calculate_customer_quote,
     evaluate_proposed_price,
     format_inr,
     quantize_money,
+)
+from quoting.settings import (
+    BelowCostOverrideError,
+    approve_customer_quote,
+    create_customer_quote,
+    format_settings_message,
+    get_owner_settings,
+    get_quote_overrides,
+    lookup_latest_landed_material_rate,
+    override_customer_quote,
+    update_owner_settings,
 )
 
 
@@ -286,3 +303,262 @@ def test_guardrail_below_cost_hard_blocked_shows_exact_loss():
     assert zero_price["guardrail_status"] == "BLOCKED_BELOW_COST"
     assert zero_price["actual_margin_pct"] is None
     assert zero_price["loss_amount"] == Decimal("1200.00")
+
+
+def _setup_temp_db(tmp_path, monkeypatch):
+    db_file = tmp_path / "quoting_test.db"
+    monkeypatch.setattr(database, "DB_PATH", db_file)
+    monkeypatch.setenv("FACTORYMATE_OWNER_TELEGRAM_ID", "999001")
+    database.initialize_database()
+    return db_file
+
+
+def test_owner_settings_persistence_validation_and_margin_help_text(tmp_path, monkeypatch):
+    """Owner settings persist as Decimals, enforce auth & margin bounds, and explain margin != markup."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+
+    defaults = get_owner_settings(999001)
+    assert defaults["is_configured"] is False
+    assert defaults["target_margin_pct"] == Decimal("25.00")
+    assert defaults["min_margin_pct"] == Decimal("15.00")
+
+    help_text = format_settings_message(defaults, 999001)
+    assert "(Price - Cost) / Price x 100" in help_text
+    assert "NOT markup on cost" in help_text
+    assert "8,000 at 20% margin = Rs 10,000" in help_text
+
+    updated = update_owner_settings(
+        999001,
+        hourly_rate="320",
+        power_cost_per_hour="75.50",
+        default_waste_pct="6",
+        default_rework_pct="2.5",
+        target_margin_pct="22",
+        min_margin_pct="12",
+    )
+    assert updated["is_configured"] is True
+    assert updated["hourly_rate"] == Decimal("320.00")
+    assert updated["power_cost_per_hour"] == Decimal("75.50")
+    assert updated["target_margin_pct"] == Decimal("22.00")
+    assert updated["min_margin_pct"] == Decimal("12.00")
+
+    with pytest.raises(PermissionError):
+        update_owner_settings(111222, target_margin_pct="20")
+
+    with pytest.raises(ValueError):
+        update_owner_settings(999001, target_margin_pct="100")
+
+    with pytest.raises(ValueError):
+        update_owner_settings(999001, min_margin_pct="25", target_margin_pct="20")
+
+
+def test_override_logging_and_below_cost_stronger_confirmation(tmp_path, monkeypatch):
+    """Below-min-margin override requires quote ID + reason + owner; below-cost requires stronger confirmation."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+
+    update_owner_settings(
+        999001,
+        hourly_rate="0",
+        power_cost_per_hour="0",
+        default_waste_pct="0",
+        default_rework_pct="0",
+        target_margin_pct="25",
+        min_margin_pct="20",
+    )
+
+    # Cost = 8,000; min safe at 20% = 10,000; proposed = 9,000 -> shortfall 1,000 (below min margin, above cost)
+    low_margin_quote = create_customer_quote(
+        999001,
+        material="Mild Steel Sheet",
+        quantity_kg="100",
+        hours_estimate="0",
+        material_rate_per_kg="80",
+        proposed_price="9000",
+    )
+    assert low_margin_quote["guardrail_status"] == "BLOCKED_BELOW_MIN_MARGIN"
+
+    # Normal approve fails on blocked quote
+    with pytest.raises(ValueError):
+        approve_customer_quote(low_margin_quote["id"], 999001)
+
+    # Non-owner cannot override
+    with pytest.raises(PermissionError):
+        override_customer_quote(low_margin_quote["id"], 888777, "Urgent order")
+
+    # Empty reason rejected
+    with pytest.raises(ValueError):
+        override_customer_quote(low_margin_quote["id"], 999001, "   ")
+
+    # Owner override logs full audit record
+    res = override_customer_quote(
+        low_margin_quote["id"],
+        999001,
+        "Strategic repeat buyer discount",
+    )
+    assert res["quote"]["status"] == "OVERRIDDEN_APPROVED"
+    assert res["override"]["override_type"] == "BELOW_MIN_MARGIN"
+    assert res["override"]["shortfall"] == Decimal("1000.00")
+
+    logs = get_quote_overrides(low_margin_quote["id"])
+    assert len(logs) == 1
+    assert logs[0]["owner_telegram_id"] == 999001
+    assert Decimal(logs[0]["price"]) == Decimal("9000.00")
+    assert logs[0]["reason"] == "Strategic repeat buyer discount"
+    assert logs[0]["created_at"]
+
+    # Cost = 8,000; proposed = 7,000 -> BELOW COST (lose 1,000)
+    below_cost_quote = create_customer_quote(
+        999001,
+        material="Mild Steel Sheet",
+        quantity_kg="100",
+        hours_estimate="0",
+        material_rate_per_kg="80",
+        proposed_price="7000",
+    )
+    assert below_cost_quote["guardrail_status"] == "BLOCKED_BELOW_COST"
+
+    # Standard override without explicit loss confirmation MUST fail and log nothing
+    with pytest.raises(BelowCostOverrideError):
+        override_customer_quote(
+            below_cost_quote["id"],
+            999001,
+            "Trying standard override",
+            confirm_loss=False,
+        )
+    assert get_quote_overrides(below_cost_quote["id"]) == []
+
+    # With confirm_loss=True it succeeds and records BELOW_COST_CONFIRMED
+    loss_res = override_customer_quote(
+        below_cost_quote["id"],
+        999001,
+        "Clear dead stock urgently",
+        confirm_loss=True,
+    )
+    assert loss_res["quote"]["status"] == "OVERRIDDEN_APPROVED"
+    assert loss_res["override"]["override_type"] == "BELOW_COST_CONFIRMED"
+    assert loss_res["override"]["loss_amount"] == Decimal("1000.00")
+
+
+def test_landed_material_rate_lookup_fresh_stale_and_missing(tmp_path, monkeypatch):
+    """Landed material rate returns source info, warns when >30 days old, and never fakes missing history."""
+
+    db_file = _setup_temp_db(tmp_path, monkeypatch)
+
+    # No history -> found=False, no silent default
+    missing = lookup_latest_landed_material_rate("Titanium Plate")
+    assert missing["found"] is False
+    assert missing["rate_per_kg"] is None
+    assert "enter the material rate" in missing["warning"].lower()
+
+    sup_id = register_supplier(
+        supplier_name="Suresh Metals",
+        company_name="Suresh Steel Co",
+        telegram_chat_id=555101,
+        owner_telegram_id=999001,
+    )
+    q_id = save_quotation(
+        supplier="Suresh Steel Co",
+        material="Mild Steel Sheet",
+        quantity_kg=100,
+        price_per_kg=62,
+        gst="Extra",
+        gst_rate=18,
+        transport=900,
+        original_message="Mild Steel Sheet 100kg Rs 62/kg + 18% GST + 900 transport",
+        supplier_id=sup_id,
+        chat_id=555101,
+        telegram_chat_id=555101,
+    )
+
+    # Set an old created date (> 30 days) on the quotation
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "UPDATE quotations SET created = ? WHERE id = ?",
+            ("2026-10-01 10:00:00", q_id),
+        )
+        conn.commit()
+
+    stale_lookup = lookup_latest_landed_material_rate(
+        "Mild Steel Sheet",
+        now=datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc),
+    )
+    assert stale_lookup["found"] is True
+    assert stale_lookup["rate_per_kg"] == Decimal("82.16")
+    assert stale_lookup["supplier_name"] == "Suresh Steel Co"
+    assert stale_lookup["quotation_id"] == q_id
+    assert stale_lookup["is_stale"] is True
+    assert "older than 30 days" in stale_lookup["warning"].lower()
+
+    fresh_lookup = lookup_latest_landed_material_rate(
+        "Mild Steel Sheet",
+        now=datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc),
+    )
+    assert fresh_lookup["found"] is True
+    assert fresh_lookup["is_stale"] is False
+    assert fresh_lookup["warning"] is None
+
+
+def test_database_migration_backs_up_copy_is_idempotent_and_preserves_rows(tmp_path, monkeypatch):
+    """Test additive quoting migration on an isolated COPY of assistant.db (or pre-quoting DB)."""
+
+    copy_db = tmp_path / "assistant_copy.db"
+    real_db = database.BASE_DIR / "assistant.db"
+
+    # Build/copy a pre-quoting database without quoting tables to simulate migration upgrade
+    if real_db.exists():
+        shutil.copy2(real_db, copy_db)
+        with sqlite3.connect(copy_db) as conn:
+            for table in database.QUOTING_TABLES:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            conn.commit()
+    else:
+        monkeypatch.setattr(database, "DB_PATH", copy_db)
+        database.initialize_database()
+        with sqlite3.connect(copy_db) as conn:
+            for table in database.QUOTING_TABLES:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            conn.commit()
+
+    # Record row counts of existing tables before migration
+    with sqlite3.connect(copy_db) as conn:
+        pre_tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        pre_counts = {
+            t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in pre_tables
+        }
+
+    for tbl in database.QUOTING_TABLES:
+        assert tbl not in pre_tables
+
+    monkeypatch.setattr(database, "DB_PATH", copy_db)
+    database.initialize_database()
+
+    # Verify backup file was created BEFORE/FOR migration and exists non-empty
+    backups = list(tmp_path.glob("assistant_copy_before_quoting_migration_*.db"))
+    assert len(backups) == 1
+    assert backups[0].exists() and backups[0].stat().st_size > 0
+
+    # Verify new tables exist and old row counts are 100% preserved
+    with sqlite3.connect(copy_db) as conn:
+        post_tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        for tbl in database.QUOTING_TABLES:
+            assert tbl in post_tables
+        for t, count in pre_counts.items():
+            assert conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == count
+
+    # Running initialize_database() again is idempotent (no duplicate backups or errors)
+    database.initialize_database()
+    backups_after = list(tmp_path.glob("assistant_copy_before_quoting_migration_*.db"))
+    assert len(backups_after) == 1
