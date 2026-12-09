@@ -26,8 +26,14 @@ QUOTING_TABLES = (
     "quote_margin_overrides",
 )
 
+ENQUIRY_TABLES = (
+    "buyer_enquiries",
+)
 
-def backup_database_file(db_path=None, label="before_quoting"):
+ADDITIVE_SCHEMA_TABLES = QUOTING_TABLES + ENQUIRY_TABLES
+
+
+def backup_database_file(db_path=None, label="before_migration"):
     """Create and verify a SQLite backup copy before applying schema migrations."""
 
     target = Path(db_path or DB_PATH)
@@ -50,11 +56,21 @@ def backup_database_file(db_path=None, label="before_quoting"):
             f"Database backup verification failed for {backup_path}."
         )
 
+    verify_conn = sqlite3.connect(f"file:{backup_path}?mode=ro", uri=True, timeout=30)
+    try:
+        check_row = verify_conn.execute("PRAGMA quick_check").fetchone()
+        if not check_row or check_row[0] != "ok":
+            raise RuntimeError(
+                f"Database backup integrity check failed for {backup_path}."
+            )
+    finally:
+        verify_conn.close()
+
     return backup_path
 
 
-def _backup_if_quoting_migration_needed(db_path=None):
-    """Back up an existing pre-quoting DB if any quoting table is missing."""
+def _backup_if_migration_needed(db_path=None):
+    """Back up an existing DB if any expected additive table is missing."""
 
     target = Path(db_path or DB_PATH)
     if not target.exists() or target.stat().st_size == 0:
@@ -74,15 +90,23 @@ def _backup_if_quoting_migration_needed(db_path=None):
     if not existing_tables or "suppliers" not in existing_tables:
         return None
 
-    if all(table in existing_tables for table in QUOTING_TABLES):
+    if all(table in existing_tables for table in ADDITIVE_SCHEMA_TABLES):
         return None
 
-    backup_path = backup_database_file(target, label="before_quoting_migration")
+    label = (
+        "before_quoting_migration"
+        if any(table not in existing_tables for table in QUOTING_TABLES)
+        else "before_enquiry_migration"
+    )
+    backup_path = backup_database_file(target, label=label)
     if backup_path is None or not Path(backup_path).exists():
         raise RuntimeError(
             "Required pre-migration database backup could not be verified."
         )
     return backup_path
+
+
+_backup_if_quoting_migration_needed = _backup_if_migration_needed
 
 
 # ============================================================
@@ -92,7 +116,7 @@ def _backup_if_quoting_migration_needed(db_path=None):
 def initialize_database():
     """Create tables and safely migrate existing data."""
 
-    _backup_if_quoting_migration_needed(DB_PATH)
+    _backup_if_migration_needed(DB_PATH)
 
     with get_connection() as connection:
 
@@ -575,6 +599,32 @@ def initialize_database():
             CREATE INDEX IF NOT EXISTS
             idx_quote_margin_overrides_quote
             ON quote_margin_overrides(quote_id)
+        """)
+
+        # ----------------------------------------------------
+        # BUYER ENQUIRIES DRAFT / APPROVAL TABLE (ADDITIVE)
+        # ----------------------------------------------------
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS buyer_enquiries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_telegram_id INTEGER NOT NULL,
+                raw_text TEXT NOT NULL,
+                extracted_json TEXT NOT NULL,
+                missing_fields_json TEXT NOT NULL,
+                questions_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'DRAFT'
+                    CHECK (status IN ('DRAFT', 'APPROVED', 'CANCELLED')),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                decided_at TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_buyer_enquiries_owner_status
+            ON buyer_enquiries(owner_telegram_id, status)
         """)
 
         connection.commit()
