@@ -81,6 +81,16 @@ from quoting.settings import (
     reject_customer_quote,
     update_owner_settings,
 )
+from enquiry.extractor import analyze_buyer_enquiry
+from enquiry.service import (
+    AlreadyApprovedEnquiryError,
+    approve_enquiry,
+    cancel_enquiry,
+    create_enquiry_draft,
+    get_active_enquiry_for_owner,
+    get_enquiry_by_id,
+    update_enquiry_question_by_number,
+)
 
 
 # CONFIGURATION
@@ -494,6 +504,16 @@ async def on_text(update, context):
         handled = await _handle_newquote_text(update, context, message_text)
         if handled:
             return
+
+    # Handle active buyer enquiry intake awaiting next message (owner only).
+    enquiry_state = context.user_data.get("enquiry_state")
+    if (
+        is_owner_telegram_id(chat_id)
+        and isinstance(enquiry_state, dict)
+        and enquiry_state.get("awaiting_text")
+    ):
+        await _process_enquiry_input(update, context, message_text)
+        return
 
     # Handle explicit confirmation/cancellation of a previewed RFQ draft.
     pending_rfq_id = context.user_data.get("pending_rfq_id")
@@ -2334,6 +2354,7 @@ async def start(update, context):
         "Use /completequote ID to complete an incomplete quotation.\n\n"
         "Owner commands:\n"
         "/settings, /setmargin, /newquote, /override, /approvequote, /rejectquote, /cancelnewquote\n"
+        "/enquiry, /approvequestions, /editquestions, /cancelenquiry\n"
         "/rfq, /confirmrfq, /retryrfq <id>, /cancelrfq, /rfqs\n"
         "/registersupplier, /linksupplier, /confirmsupplier, /cancelsupplier\n"
         "/compare <material>, /pricehistory [material]\n"
@@ -3027,6 +3048,380 @@ async def reject_customer_quote_command(update, context):
     await update.message.reply_text(reply)
 
 
+# OWNER BUYER ENQUIRY CLARIFICATION COMMANDS (DRAFT ONLY)
+
+
+def _format_enquiry_draft_message(enquiry, analysis=None):
+    extracted = enquiry.get("extracted") or {}
+    missing_fields = enquiry.get("missing_fields") or []
+    questions = enquiry.get("questions") or []
+    ambiguities = (analysis or {}).get("ambiguities") or []
+    drawing_needed = bool((analysis or {}).get("drawing_or_photo_needed")) or (
+        "drawing_or_photo" in missing_fields
+    )
+
+    qty_val = extracted.get("quantity_value")
+    qty_unit = extracted.get("quantity_unit")
+    qty_display = (
+        f"{qty_val} {qty_unit or ''}".strip()
+        if qty_val is not None
+        else "Not specified"
+    )
+
+    lines = [
+        f"BUYER ENQUIRY DRAFT (Enquiry #{enquiry['id']} | Status: {enquiry['status']})",
+        "",
+        "EXTRACTED FIELDS:",
+        f"- Product / Material: {extracted.get('product_or_material') or 'Not specified'}",
+        f"- Grade: {extracted.get('grade') or 'Not specified'}",
+        f"- Quantity: {qty_display}",
+        f"- Thickness: {extracted.get('thickness') or 'Not specified'}",
+        f"- Dimensions: {extracted.get('dimensions') or 'Not specified'}",
+        f"- Finish / Coating: {extracted.get('finish_or_coating') or 'Not specified'}",
+        f"- Tolerance: {extracted.get('tolerance') or 'Not specified'}",
+        f"- Delivery Deadline: {extracted.get('delivery_deadline') or 'Not specified'}",
+        f"- Other Specs: {extracted.get('other_specs') or 'None'}",
+        "",
+        "MISSING / AMBIGUOUS FIELDS:",
+    ]
+
+    if missing_fields:
+        lines.append("- " + ", ".join(missing_fields))
+    else:
+        lines.append("- None (all required quoting fields are present)")
+
+    if drawing_needed:
+        lines.append("- Drawing / photo needed (referenced without attachment)")
+    for amb in ambiguities:
+        lines.append(f"- Ambiguous {amb['field']}: '{amb['matched_phrase']}' ({amb['reason']})")
+
+    lines.append("")
+    if questions:
+        lines.append("DRAFT CLARIFYING QUESTIONS (For owner review — NOT sent to buyer):")
+        for idx, q in enumerate(questions, start=1):
+            lines.append(f"{idx}. [{q['field']}]")
+            lines.append(f"   EN: {q['english']}")
+            lines.append(f"   HI: {q['hindi']}")
+    else:
+        lines.append("No clarifying questions needed.")
+
+    lines.extend([
+        "",
+        "Draft commands (nothing is sent to buyers automatically):",
+        f"- /approvequestions {enquiry['id']} (or /approvequestions)",
+        "- /editquestions <number> | <English question> | <Hindi question>",
+        f"- /cancelenquiry {enquiry['id']} (or /cancelenquiry)",
+    ])
+    return "\n".join(lines)
+
+
+def _format_approved_questions_block(enquiry):
+    questions = enquiry.get("questions") or []
+    if not questions:
+        return "Approved Enquiry #" + str(enquiry["id"]) + " (no clarifying questions required)."
+    lines = [f"APPROVED CLARIFYING QUESTIONS (Enquiry #{enquiry['id']}):", ""]
+    for idx, q in enumerate(questions, start=1):
+        lines.append(f"{idx}. [{q['field']}]")
+        lines.append(f"   EN: {q['english']}")
+        lines.append(f"   HI: {q['hindi']}")
+    return "\n".join(lines)
+
+
+def _parse_positive_enquiry_id(raw_value):
+    text = str(raw_value or "").strip()
+    if not text.isdigit():
+        return None
+    val = int(text)
+    return val if val > 0 else None
+
+
+def _get_session_enquiry(context, owner_chat_id):
+    enquiry_state = context.user_data.get("enquiry_state")
+    if isinstance(enquiry_state, dict) and enquiry_state.get("active_enquiry_id") is not None:
+        return get_enquiry_by_id(
+            enquiry_state["active_enquiry_id"],
+            owner_telegram_id=owner_chat_id,
+        )
+    return None
+
+
+def _format_restart_recovery_message(enquiry):
+    questions = enquiry.get("questions") or []
+    lines = [
+        f"SAVED BUYER ENQUIRY DRAFT FOUND (Enquiry #{enquiry['id']} | Status: {enquiry['status']})",
+        "",
+        "Your Telegram session has no active draft selected (for example, after a restart).",
+        "Saved clarifying questions (NOT sent to buyer):",
+    ]
+    if questions:
+        for idx, q in enumerate(questions, start=1):
+            lines.append(f"{idx}. [{q['field']}]")
+            lines.append(f"   EN: {q['english']}")
+            lines.append(f"   HI: {q['hindi']}")
+    else:
+        lines.append("- None")
+    lines.extend([
+        "",
+        f"Confirm by explicit enquiry ID (#{enquiry['id']}):",
+        f"- /approvequestions {enquiry['id']}",
+        f"- /editquestions {enquiry['id']} | <number> | <English question> | <Hindi question>",
+        f"- /cancelenquiry {enquiry['id']}",
+    ])
+    return "\n".join(lines)
+
+
+async def _process_enquiry_input(update, context, raw_text):
+    chat_id = update.effective_chat.id
+    enquiry_state = context.user_data.get("enquiry_state")
+    if isinstance(enquiry_state, dict):
+        enquiry_state["awaiting_text"] = False
+
+    analysis = analyze_buyer_enquiry(raw_text)
+    if not analysis.get("is_valid"):
+        reply = analysis.get("error") or "Could not process buyer enquiry."
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    try:
+        enquiry = create_enquiry_draft(chat_id, analysis)
+    except (ValueError, PermissionError) as error:
+        reply = f"Could not save buyer enquiry draft: {error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    context.user_data["enquiry_state"] = {
+        "awaiting_text": False,
+        "active_enquiry_id": enquiry["id"],
+    }
+    reply = _format_enquiry_draft_message(enquiry, analysis=analysis)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def enquiry_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    if context.user_data.get("newquote_state") is not None:
+        reply = (
+            "Cannot start a buyer enquiry while a customer quote (/newquote) is active.\n"
+            "Please finish or cancel your current customer quote (/cancelnewquote) first."
+        )
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    raw_args = " ".join(context.args or []).strip()
+    if raw_args:
+        await _process_enquiry_input(update, context, raw_args)
+        return
+
+    prev = context.user_data.get("enquiry_state")
+    prev_id = prev.get("active_enquiry_id") if isinstance(prev, dict) else None
+    context.user_data["enquiry_state"] = {
+        "awaiting_text": True,
+        "active_enquiry_id": prev_id,
+    }
+    reply = (
+        "NEW BUYER ENQUIRY DRAFT\n\n"
+        "Paste or forward the buyer's enquiry message as your next text message.\n"
+        "Use /cancelenquiry to cancel."
+    )
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def approve_questions_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if len(args) > 1:
+        reply = "Invalid format. Use /approvequestions or /approvequestions <id>."
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    if len(args) == 1:
+        target_id = _parse_positive_enquiry_id(args[0])
+        if target_id is None:
+            reply = "Invalid enquiry ID. Use /approvequestions <id>."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+        enquiry = get_enquiry_by_id(target_id, owner_telegram_id=chat_id)
+        if enquiry is None:
+            reply = f"Cannot approve questions: Enquiry #{target_id} was not found for this owner account."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+    else:
+        enquiry = _get_session_enquiry(context, chat_id)
+        if enquiry is None:
+            saved_draft = get_active_enquiry_for_owner(chat_id)
+            if saved_draft is not None:
+                reply = _format_restart_recovery_message(saved_draft)
+            else:
+                reply = "No active DRAFT buyer enquiry found. Use /enquiry <message> to create a draft first."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+
+    try:
+        approved = approve_enquiry(enquiry["id"], chat_id)
+        context.user_data["enquiry_state"] = {
+            "awaiting_text": False,
+            "active_enquiry_id": approved["id"],
+        }
+        reply = (
+            _format_approved_questions_block(approved)
+            + "\n\nQuestions approved for manual use.\n\n"
+            + "Nothing has been sent to the buyer. Copy the questions and send them yourself."
+        )
+    except AlreadyApprovedEnquiryError as error:
+        reply = (
+            f"{error} No new approval was recorded.\n\n"
+            "Nothing has been sent to the buyer. Copy the questions and send them yourself."
+        )
+    except (ValueError, PermissionError) as error:
+        reply = f"Cannot approve questions: {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def edit_questions_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    raw_args = " ".join(context.args or []).strip()
+    parts = [part.strip() for part in raw_args.split("|")]
+
+    if len(parts) == 4 and all(parts):
+        id_str, number_str, english_q, hindi_q = parts
+        target_id = _parse_positive_enquiry_id(id_str)
+        if target_id is None:
+            reply = "Question edit rejected (existing draft unchanged): Invalid enquiry ID."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+        enquiry = get_enquiry_by_id(target_id, owner_telegram_id=chat_id)
+        if enquiry is None:
+            reply = f"Question edit rejected (existing draft unchanged): Enquiry #{target_id} was not found for this owner account."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+    elif len(parts) == 3 and all(parts):
+        number_str, english_q, hindi_q = parts
+        enquiry = _get_session_enquiry(context, chat_id)
+        if enquiry is None:
+            saved_draft = get_active_enquiry_for_owner(chat_id)
+            if saved_draft is not None:
+                reply = _format_restart_recovery_message(saved_draft)
+            else:
+                reply = "No active DRAFT buyer enquiry found. Use /enquiry <message> first."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+    else:
+        reply = (
+            "Invalid /editquestions format.\n\n"
+            "Use:\n"
+            "/editquestions <number> | <English question> | <Hindi question>\n"
+            "Example:\n"
+            "/editquestions 2 | When do you need delivery? | आपको माल की डिलीवरी कब चाहिए?"
+        )
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    try:
+        updated = update_enquiry_question_by_number(
+            enquiry["id"],
+            chat_id,
+            question_number=number_str,
+            english_text=english_q,
+            hindi_text=hindi_q,
+        )
+        context.user_data["enquiry_state"] = {
+            "awaiting_text": False,
+            "active_enquiry_id": updated["id"],
+        }
+        reply = "DRAFT QUESTIONS UPDATED\n\n" + _format_enquiry_draft_message(updated)
+    except (ValueError, PermissionError) as error:
+        reply = f"Question edit rejected (existing draft unchanged): {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def cancel_enquiry_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if len(args) > 1:
+        reply = "Invalid format. Use /cancelenquiry or /cancelenquiry <id>."
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    enquiry_state = context.user_data.get("enquiry_state")
+    if not args and isinstance(enquiry_state, dict) and enquiry_state.get("awaiting_text"):
+        enquiry_state["awaiting_text"] = False
+        reply = "Pending buyer enquiry input cancelled."
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    if len(args) == 1:
+        target_id = _parse_positive_enquiry_id(args[0])
+        if target_id is None:
+            reply = "Invalid enquiry ID. Use /cancelenquiry <id>."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+        enquiry = get_enquiry_by_id(target_id, owner_telegram_id=chat_id)
+        if enquiry is None:
+            reply = f"Cannot cancel enquiry: Enquiry #{target_id} was not found for this owner account."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+    else:
+        enquiry = _get_session_enquiry(context, chat_id)
+        if enquiry is None:
+            saved_draft = get_active_enquiry_for_owner(chat_id)
+            if saved_draft is not None:
+                reply = _format_restart_recovery_message(saved_draft)
+            else:
+                reply = "No active buyer enquiry to cancel."
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+
+    try:
+        cancelled = cancel_enquiry(enquiry["id"], chat_id)
+        context.user_data["enquiry_state"] = {
+            "awaiting_text": False,
+            "active_enquiry_id": cancelled["id"],
+        }
+        reply = (
+            f"BUYER ENQUIRY #{cancelled['id']} CANCELLED (Status: CANCELLED).\n"
+            "Record retained. Nothing has been sent to the buyer."
+        )
+    except (ValueError, PermissionError) as error:
+        reply = f"Cannot cancel enquiry: {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
 # SHARED COMMAND REGISTRY & ON_TEXT SLASH FALLBACK
 
 
@@ -3059,6 +3454,10 @@ def _get_command_handlers():
         ("override", override_quote_command),
         ("approvequote", approve_customer_quote_command),
         ("rejectquote", reject_customer_quote_command),
+        ("enquiry", enquiry_command),
+        ("approvequestions", approve_questions_command),
+        ("editquestions", edit_questions_command),
+        ("cancelenquiry", cancel_enquiry_command),
     )
 
 
