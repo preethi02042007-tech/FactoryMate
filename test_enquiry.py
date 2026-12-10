@@ -833,11 +833,13 @@ class _SpyTelegramBot:
         raise AssertionError("Enquiry workflow must NEVER send outbound Telegram messages.")
 
 
-def _make_enquiry_update(chat_id, text=""):
+def _make_enquiry_update(chat_id, text="", *, chat_type="private", user_id=None, is_bot=False):
     msg = _FakeEnquiryMessage(chat_id, text=text)
+    resolved_user_id = chat_id if user_id is None else user_id
     return SimpleNamespace(
         message=msg,
-        effective_chat=SimpleNamespace(id=chat_id),
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=resolved_user_id, is_bot=is_bot),
     ), msg
 
 

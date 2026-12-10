@@ -793,11 +793,22 @@ class _FakeMessage:
         return _Voice()
 
 
-def _make_update(chat_id, text="", message_id=101, voice_bytes=b""):
+def _make_update(
+    chat_id,
+    text="",
+    message_id=101,
+    voice_bytes=b"",
+    *,
+    chat_type="private",
+    user_id=None,
+    is_bot=False,
+):
     msg = _FakeMessage(chat_id, text=text, message_id=message_id, voice_bytes=voice_bytes)
+    resolved_user_id = chat_id if user_id is None else user_id
     return SimpleNamespace(
         message=msg,
-        effective_chat=SimpleNamespace(id=chat_id),
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=resolved_user_id, is_bot=is_bot),
     ), msg
 
 

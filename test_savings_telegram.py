@@ -46,10 +46,30 @@ class FakeMessage:
         self.replies.append(text)
 
 
-def _make_update(chat_id, text="", message_id=101):
+_UNSET = object()
+
+
+def _make_update(
+    chat_id,
+    text="",
+    message_id=101,
+    *,
+    chat_type="private",
+    user_id=_UNSET,
+    is_bot=False,
+    include_chat=True,
+):
+    resolved_user_id = chat_id if user_id is _UNSET else user_id
+    eff_user = (
+        None
+        if resolved_user_id is None
+        else SimpleNamespace(id=resolved_user_id, is_bot=is_bot)
+    )
+    eff_chat = SimpleNamespace(id=chat_id, type=chat_type) if include_chat else None
     msg = FakeMessage(chat_id, text=text, message_id=message_id)
     upd = SimpleNamespace(
-        effective_chat=SimpleNamespace(id=chat_id),
+        effective_chat=eff_chat,
+        effective_user=eff_user,
         message=msg,
     )
     return upd, msg
@@ -887,5 +907,218 @@ def test_10_telegram_report_distinguishes_case_a_case_b_and_case_c_across_materi
         assert LABEL_FIRST_RECORDED_BASELINE in reply
         assert LABEL_FIRST_RECORDED_UNPAIRED in reply
         assert f"  - {REASON_UNMATCHED_MATERIAL_OR_SPECS}: 1" in reply or "unmatched_material_or_specs: 1" in reply
+
+    asyncio.run(run())
+
+
+def test_11_owner_authorization_matrix_for_savings_settings_and_enquiry(tmp_path, monkeypatch, caplog):
+    """Strict owner auth matrix across /savings, /settings, and /enquiry plus masked warning logs."""
+
+    _init_temp_db(tmp_path, monkeypatch)
+
+    unauthorized_cases = [
+        ("non_owner_private", NON_OWNER_CHAT_ID, "private", NON_OWNER_CHAT_ID, False),
+        ("owner_in_group", -100999001, "group", OWNER_CHAT_ID, False),
+        ("owner_in_supergroup", -100999002, "supergroup", OWNER_CHAT_ID, False),
+        ("non_owner_in_group", -100999001, "group", NON_OWNER_CHAT_ID, False),
+        ("non_owner_group_spoofing_owner_chat_id", OWNER_CHAT_ID, "group", NON_OWNER_CHAT_ID, False),
+        ("missing_effective_user", OWNER_CHAT_ID, "private", None, False),
+        ("bot_account", OWNER_CHAT_ID, "private", OWNER_CHAT_ID, True),
+    ]
+
+    async def run():
+        # 1. Correct owner in private chat: ALLOWED
+        for cmd_name, fn, args in (
+            ("savings", bot.savings_command, []),
+            ("settings", bot.settings_command, []),
+            ("enquiry", bot.enquiry_command, ["Need", "50", "kg", "MS", "sheet"]),
+        ):
+            spy = SpyBot()
+            upd, msg = _make_update(OWNER_CHAT_ID, chat_type="private", user_id=OWNER_CHAT_ID, is_bot=False)
+            await fn(upd, _make_context(args, spy_bot=spy))
+            reply = msg.replies[-1]
+            assert "Unauthorized" not in reply, f"Expected allowed for {cmd_name}"
+            assert spy.sent_messages == []
+
+        # 2. All unauthorized matrix scenarios: DENIED across all representative commands
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            for label, cid, ctype, uid, is_bot in unauthorized_cases:
+                for cmd_name, fn, args in (
+                    ("savings", bot.savings_command, []),
+                    ("settings", bot.settings_command, []),
+                    ("enquiry", bot.enquiry_command, ["Need", "50", "kg", "MS"]),
+                ):
+                    spy = SpyBot()
+                    upd, msg = _make_update(
+                        cid,
+                        chat_type=ctype,
+                        user_id=uid,
+                        is_bot=is_bot,
+                    )
+                    await fn(upd, _make_context(args, spy_bot=spy))
+                    reply = msg.replies[-1]
+                    assert "Unauthorized" in reply, f"{cmd_name} failed to deny {label}"
+                    assert "FACTORYMATE SAVINGS" not in reply
+                    assert "OWNER QUOTE SETTINGS" not in reply
+                    assert "BUYER ENQUIRY" not in reply
+                    assert spy.sent_messages == []
+
+        # Warning logs must never expose full Telegram IDs
+        log_text = caplog.text
+        assert "Rejected unauthorized owner access attempt" in log_text
+        assert str(OWNER_CHAT_ID) not in log_text
+        assert str(NON_OWNER_CHAT_ID) not in log_text
+
+        # 3. Missing owner config: DENIED
+        monkeypatch.delenv("FACTORYMATE_OWNER_TELEGRAM_ID", raising=False)
+        for fn, args in (
+            (bot.savings_command, []),
+            (bot.settings_command, []),
+            (bot.enquiry_command, ["Need", "50", "kg"]),
+        ):
+            upd_m, msg_m = _make_update(OWNER_CHAT_ID)
+            await fn(upd_m, _make_context(args))
+            assert "not configured" in msg_m.replies[-1]
+
+    asyncio.run(run())
+
+
+def test_12_fallback_slash_dispatch_enforces_strict_owner_auth(tmp_path, monkeypatch):
+    """Fallback /savings via on_text enforces the exact same private-owner checks."""
+
+    _init_temp_db(tmp_path, monkeypatch)
+
+    async def run():
+        # Owner in private chat succeeds via fallback
+        upd_ok, msg_ok = _make_update(OWNER_CHAT_ID, text=" /savings 7")
+        await bot.on_text(upd_ok, _make_context())
+        assert "FACTORYMATE SAVINGS & PROTECTION REPORT" in msg_ok.replies[-1]
+
+        # Group, missing user, bot account, and non-owner are denied via fallback
+        for cid, ctype, uid, is_bot in (
+            (OWNER_CHAT_ID, "group", NON_OWNER_CHAT_ID, False),
+            (-100777, "supergroup", OWNER_CHAT_ID, False),
+            (OWNER_CHAT_ID, "private", None, False),
+            (OWNER_CHAT_ID, "private", OWNER_CHAT_ID, True),
+            (NON_OWNER_CHAT_ID, "private", NON_OWNER_CHAT_ID, False),
+        ):
+            upd_bad, msg_bad = _make_update(
+                cid, text="/savings", chat_type=ctype, user_id=uid, is_bot=is_bot
+            )
+            await bot.on_text(upd_bad, _make_context())
+            assert "Unauthorized" in msg_bad.replies[-1]
+            assert "FACTORYMATE SAVINGS" not in msg_bad.replies[-1]
+
+    asyncio.run(run())
+
+
+def test_13_interactive_owner_continuations_reject_non_private_or_non_owner(tmp_path, monkeypatch):
+    """Interactive owner continuations in on_text must fail closed outside private owner chat."""
+
+    _init_temp_db(tmp_path, monkeypatch)
+
+    async def run():
+        for cid, ctype, uid, is_bot in (
+            (OWNER_CHAT_ID, "group", NON_OWNER_CHAT_ID, False),
+            (-100555, "group", OWNER_CHAT_ID, False),
+            (OWNER_CHAT_ID, "private", None, False),
+            (OWNER_CHAT_ID, "private", OWNER_CHAT_ID, True),
+        ):
+            ctx = _make_context()
+            ctx.user_data = {
+                "newquote_state": {"step": "awaiting_description"},
+                "enquiry_state": {"awaiting_text": True},
+                "pending_rfq_id": 99,
+                "pending_supplier_registration": {"supplier_name": "Test"},
+            }
+            upd, msg = _make_update(
+                cid, text="CONFIRM", chat_type=ctype, user_id=uid, is_bot=is_bot
+            )
+            await bot.on_text(upd, ctx)
+            # Must NOT trigger newquote, enquiry, RFQ send, or supplier registration
+            reply = msg.replies[-1]
+            assert "Message received and saved" in reply
+            assert "RFQ #" not in reply
+            assert "SUPPLIER REGISTERED" not in reply
+            assert "BUYER ENQUIRY" not in reply
+
+    asyncio.run(run())
+
+
+def test_14_on_voice_newquote_continuation_requires_private_owner(tmp_path, monkeypatch):
+    """Voice /newquote awaiting_description must not run when update is non-private or missing user."""
+
+    _init_temp_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot, "transcribe_voice_gemini", lambda path: "Mild steel 50 kg 4 hours")
+    monkeypatch.setattr(
+        bot,
+        "_begin_newquote_extraction",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must not enter owner newquote flow")),
+    )
+
+    class _VoiceObj:
+        async def get_file(self):
+            class _F:
+                async def download_to_drive(self, path):
+                    with open(path, "wb") as f:
+                        f.write(b"fake-ogg")
+
+            return _F()
+
+    async def run():
+        for cid, ctype, uid in (
+            (OWNER_CHAT_ID, "group", NON_OWNER_CHAT_ID),
+            (-100321, "supergroup", OWNER_CHAT_ID),
+            (OWNER_CHAT_ID, "private", None),
+        ):
+            msg = SimpleNamespace(
+                chat_id=cid,
+                message_id=202,
+                voice=_VoiceObj(),
+                replies=[],
+            )
+
+            async def _reply(text, target=msg):
+                target.replies.append(text)
+
+            msg.reply_text = _reply
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=cid, type=ctype),
+                effective_user=None if uid is None else SimpleNamespace(id=uid, is_bot=False),
+                message=msg,
+            )
+            ctx = _make_context()
+            ctx.user_data["newquote_state"] = {"step": "awaiting_description"}
+            await bot.on_voice(upd, ctx)
+            assert "VOICE TRANSCRIPTION COMPLETED" in msg.replies[-1]
+
+    asyncio.run(run())
+
+
+def test_15_public_commands_and_supplier_intake_remain_accessible(tmp_path, monkeypatch):
+    """Public/supplier commands (/start, /myid, /cancelquote, quotation intake) remain available to non-owners."""
+
+    _init_temp_db(tmp_path, monkeypatch)
+
+    async def run():
+        upd_start, msg_start = _make_update(NON_OWNER_CHAT_ID)
+        await bot.start(upd_start, _make_context())
+        assert "Welcome to FactoryMate" in msg_start.replies[-1]
+
+        upd_id, msg_id = _make_update(NON_OWNER_CHAT_ID)
+        await bot.my_id(upd_id, _make_context())
+        assert str(NON_OWNER_CHAT_ID) in msg_id.replies[-1]
+
+        upd_cancel, msg_cancel = _make_update(NON_OWNER_CHAT_ID)
+        await bot.cancel_quote(upd_cancel, _make_context())
+        assert "pending quotation has been cancelled" in msg_cancel.replies[-1]
+
+        upd_quote, msg_quote = _make_update(
+            NON_OWNER_CHAT_ID,
+            text="Mild Steel Sheet 100 kg Rs 65/kg GST extra 18% Transport 1200",
+        )
+        await bot.on_text(upd_quote, _make_context())
+        assert "QUOTATION COMPLETED AND SAVED" in msg_quote.replies[-1]
 
     asyncio.run(run())

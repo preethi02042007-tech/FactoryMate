@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+from telegram.constants import ChatType
 from telegram.ext import (
     ApplicationBuilder,
     MessageHandler,
@@ -508,7 +509,7 @@ async def on_text(update, context):
     save(chat_id, "in", "text", message_text)
 
     # Handle active /newquote customer quoting flow (owner only).
-    if is_owner_telegram_id(chat_id) and context.user_data.get("newquote_state") is not None:
+    if _is_owner_private_update(update) and context.user_data.get("newquote_state") is not None:
         handled = await _handle_newquote_text(update, context, message_text)
         if handled:
             return
@@ -516,7 +517,7 @@ async def on_text(update, context):
     # Handle active buyer enquiry intake awaiting next message (owner only).
     enquiry_state = context.user_data.get("enquiry_state")
     if (
-        is_owner_telegram_id(chat_id)
+        _is_owner_private_update(update)
         and isinstance(enquiry_state, dict)
         and enquiry_state.get("awaiting_text")
     ):
@@ -525,7 +526,7 @@ async def on_text(update, context):
 
     # Handle explicit confirmation/cancellation of a previewed RFQ draft.
     pending_rfq_id = context.user_data.get("pending_rfq_id")
-    if pending_rfq_id is not None and is_owner_telegram_id(chat_id):
+    if pending_rfq_id is not None and _is_owner_private_update(update):
         upper_text = message_text.upper()
         if upper_text == "CONFIRM":
             await _finalize_rfq_send(update, context, pending_rfq_id)
@@ -543,7 +544,7 @@ async def on_text(update, context):
 
     # Handle interactive RFQ creation wizard for the owner.
     rfq_draft = context.user_data.get("rfq_draft")
-    if rfq_draft is not None and is_owner_telegram_id(chat_id):
+    if rfq_draft is not None and _is_owner_private_update(update):
         step = rfq_draft.get("step")
         if step == "material":
             rfq_draft["material"] = message_text
@@ -583,7 +584,7 @@ async def on_text(update, context):
 
     # Handle explicit confirmation/cancellation of pending supplier registration or linking.
     pending_sup_reg = context.user_data.get("pending_supplier_registration")
-    if pending_sup_reg is not None and is_owner_telegram_id(chat_id):
+    if pending_sup_reg is not None and _is_owner_private_update(update):
         upper_text = message_text.upper()
         if upper_text == "CONFIRM":
             await _finalize_supplier_registration(update, context)
@@ -596,7 +597,7 @@ async def on_text(update, context):
             return
 
     pending_sup_link = context.user_data.get("pending_supplier_link")
-    if pending_sup_link is not None and is_owner_telegram_id(chat_id):
+    if pending_sup_link is not None and _is_owner_private_update(update):
         upper_text = message_text.upper()
         if upper_text == "CONFIRM":
             await _finalize_supplier_link(update, context)
@@ -610,7 +611,7 @@ async def on_text(update, context):
 
     # Handle interactive supplier registration wizard for the owner.
     sup_reg_draft = context.user_data.get("supplier_reg_draft")
-    if sup_reg_draft is not None and is_owner_telegram_id(chat_id):
+    if sup_reg_draft is not None and _is_owner_private_update(update):
         step = sup_reg_draft.get("step")
         if step == "supplier_name":
             sup_reg_draft["supplier_name"] = message_text
@@ -645,7 +646,7 @@ async def on_text(update, context):
 
     # Handle interactive supplier linking wizard for the owner.
     sup_link_draft = context.user_data.get("supplier_link_draft")
-    if sup_link_draft is not None and is_owner_telegram_id(chat_id):
+    if sup_link_draft is not None and _is_owner_private_update(update):
         step = sup_link_draft.get("step")
         if step == "supplier_id":
             try:
@@ -758,7 +759,7 @@ async def on_text(update, context):
 
             price_alert = get_quotation_price_alert(updated["id"])
             if price_alert and price_alert.get("alert_triggered"):
-                if is_owner_telegram_id(chat_id):
+                if _is_owner_private_update(update):
                     reply += "\n\n" + price_alert["alert_message"]
                 else:
                     owner_id = get_owner_telegram_id()
@@ -1013,7 +1014,7 @@ async def on_text(update, context):
 
     price_alert = get_quotation_price_alert(quotation_id)
     if price_alert and price_alert.get("alert_triggered"):
-        if is_owner_telegram_id(chat_id):
+        if _is_owner_private_update(update):
             reply += "\n\n" + price_alert["alert_message"]
         else:
             owner_id = get_owner_telegram_id()
@@ -1315,7 +1316,7 @@ async def on_voice(update, context):
         if (
             nq_state is not None
             and nq_state.get("step") == "awaiting_description"
-            and is_owner_telegram_id(m.chat_id)
+            and _is_owner_private_update(update)
         ):
             reply = (
                 f"VOICE TRANSCRIPTION ({method}):\n{transcription}\n\n"
@@ -1489,14 +1490,60 @@ async def on_photo(update, context):
 # OWNER AUTHORIZATION HELPER
 
 
+def _is_owner_private_update(update):
+    """Return True only when update comes from the configured owner user in a private chat."""
+
+    if get_owner_telegram_id() is None or update is None:
+        return False
+
+    chat = getattr(update, "effective_chat", None)
+    user = getattr(update, "effective_user", None)
+    if chat is None or user is None:
+        return False
+
+    if getattr(chat, "type", None) != ChatType.PRIVATE:
+        return False
+
+    if getattr(user, "is_bot", False):
+        return False
+
+    chat_id = getattr(chat, "id", None)
+    user_id = getattr(user, "id", None)
+    if (
+        chat_id is None
+        or user_id is None
+        or isinstance(chat_id, bool)
+        or isinstance(user_id, bool)
+    ):
+        return False
+
+    try:
+        chat_int = int(chat_id)
+        user_int = int(user_id)
+    except (TypeError, ValueError):
+        return False
+
+    if chat_int != user_int:
+        return False
+
+    return is_owner_telegram_id(user_int)
+
+
 async def _ensure_owner(update):
-    chat_id = update.effective_chat.id
     if get_owner_telegram_id() is None:
         await update.message.reply_text(
             "Owner Telegram ID is not configured in .env."
         )
         return False
-    if not is_owner_telegram_id(chat_id):
+    if not _is_owner_private_update(update):
+        chat = getattr(update, "effective_chat", None)
+        user = getattr(update, "effective_user", None)
+        logging.warning(
+            "Rejected unauthorized owner access attempt (chat=%s, chat_type=%s, user=%s).",
+            mask_telegram_id(getattr(chat, "id", None)),
+            getattr(chat, "type", None),
+            mask_telegram_id(getattr(user, "id", None)),
+        )
         await update.message.reply_text(
             "Unauthorized: only the configured factory owner can use this command."
         )

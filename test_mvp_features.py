@@ -26,8 +26,9 @@ def isolated_db(tmp_path, monkeypatch):
     return db_file
 
 
-def _make_update(chat_id, text=""):
+def _make_update(chat_id, text="", *, chat_type="private", user_id=None, is_bot=False):
     reply_mock = AsyncMock()
+    resolved_user_id = chat_id if user_id is None else user_id
     message = SimpleNamespace(
         chat_id=chat_id,
         text=text,
@@ -35,7 +36,8 @@ def _make_update(chat_id, text=""):
         reply_text=reply_mock,
     )
     return SimpleNamespace(
-        effective_chat=SimpleNamespace(id=chat_id),
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=resolved_user_id, is_bot=is_bot),
         message=message,
     )
 
@@ -1156,7 +1158,11 @@ def _make_voice_update(chat_id, message_id=501, payload_bytes=b"fake-ogg-audio")
         voice=voice,
         reply_text=reply_mock,
     )
-    return SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=message)
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id, type="private"),
+        effective_user=SimpleNamespace(id=chat_id, is_bot=False),
+        message=message,
+    )
 
 
 def _make_photo_update(chat_id, message_id=601, payload_bytes=b"fake-jpeg-bytes"):
@@ -1175,7 +1181,11 @@ def _make_photo_update(chat_id, message_id=601, payload_bytes=b"fake-jpeg-bytes"
         photo=[photo_size],
         reply_text=reply_mock,
     )
-    return SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id), message=message)
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id, type="private"),
+        effective_user=SimpleNamespace(id=chat_id, is_bot=False),
+        message=message,
+    )
 
 
 def test_voice_quote_reader_gemini_success_and_whisper_fallback(isolated_db, tmp_path, monkeypatch):
