@@ -1,4 +1,12 @@
 
+"""Manual live-database smoke check for FactoryMate backend services.
+
+WARNING: This standalone script does NOT redirect ``database.DB_PATH`` to a
+temporary database. Running it opens and calls ``initialize_database()``
+directly on the real production ``assistant.db``. Do NOT run this file as an
+ordinary isolated test or concurrently with the live Telegram bot.
+"""
+
 from database import initialize_database
 from supplier_service import get_all_suppliers
 from quotation_service import get_all_quotations

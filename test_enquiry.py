@@ -2,9 +2,7 @@
 
 import asyncio
 from decimal import Decimal
-import hashlib
 import json
-import shutil
 import sqlite3
 from types import SimpleNamespace
 import pytest
@@ -33,14 +31,6 @@ from enquiry.service import (
     get_enquiry_by_id,
     update_enquiry_question_by_number,
 )
-
-
-def _sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _build_isolated_pre_enquiry_db(db_path):
@@ -244,11 +234,7 @@ def _build_isolated_pre_enquiry_db(db_path):
 
 
 def test_buyer_enquiries_migration_on_copy_with_verified_pre_backup(tmp_path, monkeypatch):
-    """Verify backup creation/validity BEFORE migration, identical row counts, idempotency, and untouched prod DB."""
-
-    real_db = database.BASE_DIR / "assistant.db"
-    real_hash_before = _sha256(real_db) if real_db.exists() else None
-    real_size_before = real_db.stat().st_size if real_db.exists() else None
+    """Verify backup creation/validity BEFORE migration, identical row counts, and idempotency on an isolated fixture."""
 
     pre_migration_db = tmp_path / "isolated_pre_enquiry_factorymate.db"
     _build_isolated_pre_enquiry_db(pre_migration_db)
@@ -355,11 +341,6 @@ def test_buyer_enquiries_migration_on_copy_with_verified_pre_backup(tmp_path, mo
     # Backup remains valid and readable after migrations
     with sqlite3.connect(f"file:{backup_file}?mode=ro", uri=True) as bconn:
         assert bconn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-
-    # Real production assistant.db MUST be byte-for-byte untouched
-    if real_db.exists():
-        assert real_db.stat().st_size == real_size_before
-        assert _sha256(real_db) == real_hash_before
 
 
 def test_buyer_enquiries_allowed_statuses_fresh_db(tmp_path, monkeypatch):

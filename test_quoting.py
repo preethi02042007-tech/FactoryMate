@@ -3,7 +3,6 @@
 import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
-import shutil
 import sqlite3
 from types import SimpleNamespace
 import pytest
@@ -510,29 +509,139 @@ def test_landed_material_rate_lookup_fresh_stale_and_missing(tmp_path, monkeypat
     assert fresh_lookup["warning"] is None
 
 
+def _build_isolated_pre_quoting_db(db_path):
+    """Build a standalone pre-quoting SQLite fixture inside tmp_path without touching assistant.db."""
+
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE suppliers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                supplier_name TEXT NOT NULL,
+                company_name TEXT,
+                phone_number TEXT,
+                telegram_chat_id INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE quotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                supplier TEXT,
+                material TEXT,
+                quantity_kg REAL,
+                price_per_kg REAL,
+                gst TEXT,
+                gst_rate REAL,
+                transport REAL,
+                original_message TEXT,
+                created TEXT DEFAULT CURRENT_TIMESTAMP,
+                supplier_id INTEGER,
+                telegram_chat_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'INCOMPLETE',
+                missing_fields TEXT,
+                transport_status TEXT,
+                source_channel TEXT NOT NULL DEFAULT 'telegram',
+                sender_id TEXT,
+                source_message_id TEXT,
+                rfq_id INTEGER
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                direction TEXT,
+                kind TEXT,
+                text TEXT,
+                file_path TEXT,
+                created TEXT DEFAULT CURRENT_TIMESTAMP,
+                channel TEXT NOT NULL DEFAULT 'telegram',
+                sender_id TEXT,
+                provider_message_id TEXT,
+                processing_status TEXT NOT NULL DEFAULT 'PROCESSED',
+                processing_attempts INTEGER NOT NULL DEFAULT 0,
+                processing_started_at TEXT,
+                processed_at TEXT,
+                last_error TEXT
+            );
+            CREATE TABLE supplier_performance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                supplier_id INTEGER NOT NULL,
+                delivery_status TEXT NOT NULL,
+                quality_issue INTEGER NOT NULL,
+                notes TEXT,
+                recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE rfqs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_telegram_id INTEGER NOT NULL,
+                material TEXT NOT NULL,
+                quantity TEXT NOT NULL,
+                specifications TEXT,
+                required_by_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'DRAFT',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at TEXT
+            );
+            CREATE TABLE rfq_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rfq_id INTEGER NOT NULL,
+                supplier_id INTEGER NOT NULL,
+                supplier_name TEXT NOT NULL,
+                telegram_chat_id INTEGER NOT NULL,
+                delivery_status TEXT NOT NULL,
+                error_message TEXT,
+                sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE purchase_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quotation_id INTEGER,
+                rfq_id INTEGER,
+                proposed_by_chat_id INTEGER,
+                decision_status TEXT NOT NULL DEFAULT 'PENDING',
+                owner_telegram_id INTEGER,
+                decision_notes TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                decided_at TEXT
+            );
+            CREATE TABLE whatsapp_conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL DEFAULT 'IDLE',
+                data TEXT,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE whatsapp_processed_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_message_id TEXT NOT NULL UNIQUE,
+                sender_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                quotation_id INTEGER,
+                response_text TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO suppliers (supplier_name, company_name, telegram_chat_id)
+                VALUES ('Suresh Metals', 'Suresh Co', 555101);
+            INSERT INTO quotations (
+                supplier, material, quantity_kg, price_per_kg, gst, gst_rate,
+                transport, status, missing_fields, supplier_id, telegram_chat_id
+            ) VALUES (
+                'Suresh Co', 'Mild Steel Sheet', 100.0, 62.0, 'Extra', 18.0,
+                900.0, 'COMPLETE', '[]', 1, 555101
+            );
+            INSERT INTO messages (chat_id, direction, kind, text)
+                VALUES (999001, 'in', 'text', 'Pre-quoting message fixture');
+            """
+        )
+        conn.commit()
+
+
 def test_database_migration_backs_up_copy_is_idempotent_and_preserves_rows(tmp_path, monkeypatch):
-    """Test additive quoting migration on an isolated COPY of assistant.db (or pre-quoting DB)."""
+    """Test additive quoting migration on an isolated pre-quoting fixture inside tmp_path."""
 
-    copy_db = tmp_path / "assistant_copy.db"
-    real_db = database.BASE_DIR / "assistant.db"
-
-    # Build/copy a pre-quoting database without quoting tables to simulate migration upgrade
-    if real_db.exists():
-        shutil.copy2(real_db, copy_db)
-        with sqlite3.connect(copy_db) as conn:
-            for table in database.QUOTING_TABLES:
-                conn.execute(f"DROP TABLE IF EXISTS {table}")
-            conn.commit()
-    else:
-        monkeypatch.setattr(database, "DB_PATH", copy_db)
-        database.initialize_database()
-        with sqlite3.connect(copy_db) as conn:
-            for table in database.QUOTING_TABLES:
-                conn.execute(f"DROP TABLE IF EXISTS {table}")
-            conn.commit()
+    pre_quoting_db = tmp_path / "isolated_pre_quoting.db"
+    _build_isolated_pre_quoting_db(pre_quoting_db)
 
     # Record row counts of existing tables before migration
-    with sqlite3.connect(copy_db) as conn:
+    with sqlite3.connect(pre_quoting_db) as conn:
         pre_tables = {
             r[0]
             for r in conn.execute(
@@ -547,16 +656,18 @@ def test_database_migration_backs_up_copy_is_idempotent_and_preserves_rows(tmp_p
     for tbl in database.QUOTING_TABLES:
         assert tbl not in pre_tables
 
-    monkeypatch.setattr(database, "DB_PATH", copy_db)
+    monkeypatch.setattr(database, "DB_PATH", pre_quoting_db)
     database.initialize_database()
 
-    # Verify backup file was created BEFORE/FOR migration and exists non-empty
-    backups = list(tmp_path.glob("assistant_copy_before_quoting_migration_*.db"))
+    # Verify backup file was created BEFORE/FOR migration, is non-empty, and passes integrity check
+    backups = list(tmp_path.glob("isolated_pre_quoting_before_quoting_migration_*.db"))
     assert len(backups) == 1
     assert backups[0].exists() and backups[0].stat().st_size > 0
+    with sqlite3.connect(f"file:{backups[0]}?mode=ro", uri=True) as bconn:
+        assert bconn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
     # Verify new tables exist and old row counts are 100% preserved
-    with sqlite3.connect(copy_db) as conn:
+    with sqlite3.connect(pre_quoting_db) as conn:
         post_tables = {
             r[0]
             for r in conn.execute(
@@ -570,8 +681,11 @@ def test_database_migration_backs_up_copy_is_idempotent_and_preserves_rows(tmp_p
 
     # Running initialize_database() again is idempotent (no duplicate backups or errors)
     database.initialize_database()
-    backups_after = list(tmp_path.glob("assistant_copy_before_quoting_migration_*.db"))
+    backups_after = list(tmp_path.glob("isolated_pre_quoting_before_quoting_migration_*.db"))
     assert len(backups_after) == 1
+    with sqlite3.connect(pre_quoting_db) as conn:
+        for t, count in pre_counts.items():
+            assert conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == count
 
 
 def test_extractor_strict_json_null_missing_and_never_invents_numbers():
