@@ -56,6 +56,10 @@ REASON_OUTSIDE_LOOKBACK_WINDOW = "outside_lookback_window"
 REASON_SAME_QUOTATION_OR_DECISION = "same_quotation_or_decision"
 REASON_NO_ELIGIBLE_PRIOR_BASELINE = "no_eligible_prior_baseline"
 
+LABEL_FIRST_RECORDED_BASELINE = "first recorded purchase, used as baseline"
+LABEL_FIRST_RECORDED_UNPAIRED = "first recorded purchase, no prior baseline yet"
+LABEL_PAIRED_ACTUAL = "paired with prior qualifying baseline"
+
 EXCLUSION_PRIORITY_ORDER = (
     REASON_UNAPPROVED_DECISION,
     REASON_INVALID_DECISION_TIMESTAMP,
@@ -83,6 +87,29 @@ def quantize_money_half_up(value):
         return None
     dec = value if isinstance(value, Decimal) else Decimal(str(value))
     return dec.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+
+def serialize_decimal_safe(obj):
+    """Recursively convert Decimal values to JSON-safe fixed-point strings.
+
+    Never converts financial Decimals to floats and never emits ``Decimal('...')``.
+    """
+
+    if isinstance(obj, Decimal):
+        normalized = ZERO if obj == ZERO else obj
+        txt = format(normalized, "f")
+        if obj == ZERO and "." in format(obj, "f"):
+            # Preserve requested/quantized scale such as Decimal('0.00') -> '0.00'
+            raw = format(obj, "f")
+            txt = raw[1:] if raw.startswith("-") else raw
+        return txt
+    if isinstance(obj, dict):
+        return {str(k): serialize_decimal_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [serialize_decimal_safe(item) for item in obj]
+    if isinstance(obj, (frozenset, set)):
+        return [serialize_decimal_safe(item) for item in sorted(obj, key=str)]
+    return obj
 
 
 def _to_finite_decimal(raw_value):
@@ -537,6 +564,9 @@ def evaluate_savings_from_records(
     pairs = []
     gross_savings_exact = ZERO
     price_increases_exact = ZERO
+    paired_actual_ids = set()
+    used_as_baseline_ids = set()
+    pending_unpaired = []
 
     for actual_entry in eligible_actual_candidates:
         actual_payload = actual_entry["payload"]
@@ -547,7 +577,7 @@ def evaluate_savings_from_records(
         skipped_prior = []
 
         for cand in baseline_pool_desc:
-            # Stop comparing candidates at or after actual_entry
+            # Strictly prior only: earlier timestamp OR identical timestamp with lower decision_id
             if cand["decided_at_utc"] > actual_ts or (
                 cand["decided_at_utc"] == actual_ts and cand["decision_id"] >= actual_entry["decision_id"]
             ):
@@ -573,15 +603,11 @@ def evaluate_savings_from_records(
             unpaired_reason = _pick_unpaired_primary_reason(
                 [item["reason"] for item in skipped_prior]
             )
-            _record_exclusion(
-                actual_entry["decision_id"],
-                actual_entry["quotation_id"],
-                "APPROVED",
-                _format_utc_ts(actual_ts),
-                unpaired_reason,
-                "No eligible qualifying prior approved purchase decision within look-back window.",
-            )
+            pending_unpaired.append((actual_entry, unpaired_reason))
             continue
+
+        paired_actual_ids.add(actual_entry["decision_id"])
+        used_as_baseline_ids.add(matched_baseline["decision_id"])
 
         b_payload = matched_baseline["payload"]
         diff_per_kg_exact = b_payload["landed_rate_per_kg"] - actual_payload["landed_rate_per_kg"]
@@ -632,9 +658,63 @@ def evaluate_savings_from_records(
             },
         })
 
+    # Classify eligible unpaired decisions:
+    # - A first recorded qualifying purchase that WAS used as a baseline for a later decision
+    #   is recorded in baseline_only_decisions ("first recorded purchase, used as baseline"),
+    #   and MUST NOT be counted as an excluded/invalid record.
+    baseline_only_decisions = []
+    for actual_entry, unpaired_reason in pending_unpaired:
+        d_id = actual_entry["decision_id"]
+        if (
+            unpaired_reason == REASON_NO_ELIGIBLE_PRIOR_BASELINE
+            and d_id in used_as_baseline_ids
+        ):
+            formatted = _format_audit_side(actual_entry["payload"], actual_entry["decided_at_utc"])
+            formatted["eligible_as_baseline"] = True
+            formatted["eligible_as_actual"] = True
+            formatted["has_prior_baseline"] = False
+            formatted["used_as_baseline"] = True
+            formatted["classification_label"] = LABEL_FIRST_RECORDED_BASELINE
+            baseline_only_decisions.append(formatted)
+        else:
+            _record_exclusion(
+                d_id,
+                actual_entry["quotation_id"],
+                "APPROVED",
+                _format_utc_ts(actual_entry["decided_at_utc"]),
+                unpaired_reason,
+                "No eligible qualifying prior approved purchase decision within look-back window.",
+            )
+
+    eligible_decisions_annotated = []
+    for entry in eligible_actual_candidates:
+        d_id = entry["decision_id"]
+        has_prior = d_id in paired_actual_ids
+        used_as_base = d_id in used_as_baseline_ids
+        formatted = _format_audit_side(entry["payload"], entry["decided_at_utc"])
+        formatted["eligible_as_baseline"] = True
+        formatted["eligible_as_actual"] = True
+        formatted["has_prior_baseline"] = has_prior
+        formatted["used_as_baseline"] = used_as_base
+        if has_prior:
+            formatted["classification_label"] = LABEL_PAIRED_ACTUAL
+        elif used_as_base:
+            formatted["classification_label"] = LABEL_FIRST_RECORDED_BASELINE
+        else:
+            formatted["classification_label"] = LABEL_FIRST_RECORDED_UNPAIRED
+        eligible_decisions_annotated.append(formatted)
+
     net_saving_exact = gross_savings_exact - price_increases_exact
     has_pairs = len(pairs) > 0
 
+    # Summary count semantics:
+    # - total_records_examined: total rows inspected in purchase_decisions.
+    # - eligible_decisions_count: reporting-window APPROVED decisions passing record eligibility.
+    # - eligible_pairs_count: eligible reporting-window decisions that matched a prior baseline.
+    # - baseline_only_decisions_count: reporting-window eligible purchases with no prior baseline
+    #   that were actually used as baselines for later purchases (never counted as excluded).
+    # - excluded_records_count: records excluded due to ineligibility, duplication, or missing/mismatched
+    #   baseline (excluding first-purchase baselines already accounted for in baseline_only_decisions_count).
     return {
         "status": "OK" if has_pairs else "NOT_ENOUGH_HISTORY",
         "user_summary": (
@@ -659,11 +739,13 @@ def evaluate_savings_from_records(
         "outside_reporting_window_count": len(outside_window_records),
         "eligible_decisions_count": len(eligible_actual_candidates),
         "eligible_pairs_count": len(pairs),
+        "baseline_only_decisions_count": len(baseline_only_decisions),
+        "baseline_only_decisions": baseline_only_decisions,
         "excluded_records_count": len(excluded_details),
         "duplicate_approved_decisions_excluded": duplicate_approved_decisions_excluded,
         "exclusions_by_reason": exclusions_by_reason,
         "excluded_details": excluded_details,
-        "eligible_decisions": [_format_audit_side(e["payload"], e["decided_at_utc"]) for e in eligible_actual_candidates],
+        "eligible_decisions": eligible_decisions_annotated,
         "pairs": pairs,
     }
 

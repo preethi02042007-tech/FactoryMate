@@ -6,6 +6,7 @@ All tests construct temporary SQLite fixture databases inside pytest's
 
 from datetime import datetime
 from decimal import Decimal
+import json
 from pathlib import Path
 import sqlite3
 import pytest
@@ -14,6 +15,8 @@ import database
 from savings.engine import (
     DEFAULT_BASELINE_LOOKBACK_DAYS,
     DEFAULT_REPORTING_PERIOD_DAYS,
+    LABEL_FIRST_RECORDED_BASELINE,
+    LABEL_PAIRED_ACTUAL,
     REASON_DUPLICATE_APPROVED_QUOTATION,
     REASON_GST_BASIS_MISMATCH,
     REASON_INCOMPLETE_QUOTATION,
@@ -29,6 +32,7 @@ from savings.engine import (
     REASON_UNVERIFIED_SUPPLIER,
     _evaluate_baseline_candidate,
     calculate_procurement_savings,
+    serialize_decimal_safe,
 )
 from savings.reader import open_readonly_connection
 
@@ -682,3 +686,120 @@ def test_27_no_savings_code_or_test_opens_production_database():
     reader_src = (root / "savings" / "reader.py").read_text(encoding="utf-8")
     assert "mode=ro" in reader_src
     assert "PRAGMA query_only = ON" in reader_src
+
+
+def test_28_same_timestamp_lower_id_accepted_higher_id_and_later_rejected(tmp_path, monkeypatch):
+    """Part B1: Lower ID at same timestamp accepted; higher ID and later timestamp rejected."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    sup = _insert_supplier(db)
+    same_ts = "2026-12-05 10:00:00"
+
+    q_actual = _insert_quotation(db, supplier_id=sup, price_per_kg=75, gst="Included", gst_rate=None, transport=0)
+    d_low = _insert_decision(db, quotation_id=q_actual, decided_at=same_ts)
+
+    q_higher = _insert_quotation(db, supplier_id=sup, price_per_kg=90, gst="Included", gst_rate=None, transport=0)
+    d_high = _insert_decision(db, quotation_id=q_higher, decided_at=same_ts)
+
+    q_later = _insert_quotation(db, supplier_id=sup, price_per_kg=100, gst="Included", gst_rate=None, transport=0)
+    d_later = _insert_decision(db, quotation_id=q_later, decided_at="2026-12-06 10:00:00")
+
+    actual_stub = {
+        "decision_id": d_low,
+        "quotation_id": q_actual,
+        "decided_at_utc": datetime(2026, 12, 5, 10, 0, 0),
+        "normalized_material": "mild steel sheet",
+        "spec_tokens": frozenset({"2mm"}),
+        "unit": "kg",
+        "gst_basis": ("included", Decimal("0")),
+    }
+    higher_same_ts = {
+        "decision_id": d_high,
+        "quotation_id": q_higher,
+        "decided_at_utc": datetime(2026, 12, 5, 10, 0, 0),
+        "is_record_eligible": True,
+        "record_exclusion_reason": None,
+        "payload": actual_stub,
+    }
+    later_ts = {
+        "decision_id": d_later,
+        "quotation_id": q_later,
+        "decided_at_utc": datetime(2026, 12, 6, 10, 0, 0),
+        "is_record_eligible": True,
+        "record_exclusion_reason": None,
+        "payload": actual_stub,
+    }
+
+    assert _evaluate_baseline_candidate(actual_stub, higher_same_ts, datetime(2026, 6, 1, 0, 0, 0)) == (False, None)
+    assert _evaluate_baseline_candidate(actual_stub, later_ts, datetime(2026, 6, 1, 0, 0, 0)) == (False, None)
+
+    # Full engine: d_high uses d_low (lower ID at same_ts), d_later uses d_high (earlier timestamp), d_low is first purchase
+    res = calculate_procurement_savings(as_of=AS_OF_FIXED)
+    assert res["eligible_pairs_count"] == 2
+    assert res["pairs"][0]["baseline"]["decision_id"] == d_low
+    assert res["pairs"][0]["actual"]["decision_id"] == d_high
+    assert res["pairs"][1]["baseline"]["decision_id"] == d_high
+    assert res["pairs"][1]["actual"]["decision_id"] == d_later
+
+
+def test_29_decimal_safe_serializer():
+    """Part B2: Recursively converts Decimals to fixed-point strings for JSON without Decimal('...')."""
+
+    assert serialize_decimal_safe(Decimal("654.00")) == "654.00"
+    assert serialize_decimal_safe(Decimal("0.00")) == "0.00"
+    assert serialize_decimal_safe(Decimal("-0.00")) == "0.00"
+    assert serialize_decimal_safe(Decimal("-500.00")) == "-500.00"
+
+    sample = {
+        "net_saving": Decimal("654.00"),
+        "nested": [
+            {"rate": Decimal("88.70"), "negative": Decimal("-12.34")},
+            (Decimal("0"), True, None, 42, "ok"),
+        ],
+    }
+    serialized = serialize_decimal_safe(sample)
+    assert serialized == {
+        "net_saving": "654.00",
+        "nested": [
+            {"rate": "88.70", "negative": "-12.34"},
+            ["0", True, None, 42, "ok"],
+        ],
+    }
+    dumped = json.dumps(serialized)
+    assert "Decimal(" not in dumped
+    assert json.loads(dumped) == serialized
+
+
+def test_30_first_purchase_used_as_baseline_not_excluded(tmp_path, monkeypatch):
+    """Part B3: First qualifying purchase used as baseline is labeled clearly and never counted as excluded."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    s1 = _insert_supplier(db, name="Sup One", company="Alpha Steels")
+    s2 = _insert_supplier(db, name="Sup Two", company="Beta Steels")
+
+    q1 = _insert_quotation(db, supplier_id=s1, supplier_label="Alpha Steels", material="Mild Steel Sheet 2mm", price_per_kg=65, gst="Extra", gst_rate=18, transport=1200)
+    d1 = _insert_decision(db, quotation_id=q1, decided_at="2026-11-15 10:00:00")
+
+    q2 = _insert_quotation(db, supplier_id=s2, supplier_label="Beta Steels", material="MS Sheet 2mm", price_per_kg=62, gst="Extra", gst_rate=18, transport=900)
+    d2 = _insert_decision(db, quotation_id=q2, decided_at="2026-12-08 10:00:00")
+
+    res = calculate_procurement_savings(reporting_period_days=30, baseline_lookback_days=180, as_of=AS_OF_FIXED)
+    assert res["eligible_decisions_count"] == 2
+    assert res["eligible_pairs_count"] == 1
+    assert res["baseline_only_decisions_count"] == 1
+    assert res["excluded_records_count"] == 0
+    assert res["excluded_details"] == []
+    assert res["exclusions_by_reason"] == {}
+    assert res["net_saving_display"] == Decimal("654.00")
+
+    by_id = {item["decision_id"]: item for item in res["eligible_decisions"]}
+    assert by_id[d1]["classification_label"] == LABEL_FIRST_RECORDED_BASELINE
+    assert by_id[d1]["classification_label"] == "first recorded purchase, used as baseline"
+    assert by_id[d1]["eligible_as_baseline"] is True
+    assert by_id[d1]["eligible_as_actual"] is True
+    assert by_id[d1]["has_prior_baseline"] is False
+    assert by_id[d1]["used_as_baseline"] is True
+
+    assert by_id[d2]["classification_label"] == LABEL_PAIRED_ACTUAL
+    assert by_id[d2]["has_prior_baseline"] is True
+    assert by_id[d2]["used_as_baseline"] is False
