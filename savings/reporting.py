@@ -33,9 +33,20 @@ from savings.reader import (
 )
 
 QUOTE_PROTECTION_LIMITATION = "Blocked quotes later repriced in place are not recorded."
+QUOTE_PROTECTION_REJECTED_POLICY = (
+    "Quotes with status='REJECTED' are reported separately under rejected_quotes "
+    "rather than unoverridden blocked categories because customer_quotes does not record rejection reasons."
+)
 QUOTE_SPREAD_LABEL = "Quote spread only, not savings."
+QUOTE_SPREAD_SELECTION_POLICY = (
+    "Only eligible quotations enter the candidate pool; ineligible quotations are excluded upfront "
+    "and cannot replace an eligible quotation or enter the spread. Within each compatible group, "
+    "at most one quotation per distinct supplier is selected using the latest eligible quotation "
+    "ordered by (created_at_utc DESC, quotation_id DESC)."
+)
 REASON_SINGLE_SUPPLIER_ONLY = "single_supplier_only"
 REASON_OUTSIDE_REPORTING_WINDOW = "outside_reporting_window"
+REASON_OLDER_SUPPLIER_QUOTE_SUPERSEDED = "older_supplier_quote_superseded"
 
 
 def _dec_or_zero(value):
@@ -88,6 +99,9 @@ def evaluate_quote_protection_from_records(
     overridden_loss_total = ZERO
 
     clean_approved_count = 0
+    rejected_count = 0
+    rejected_with_blocked_guardrail_count = 0
+    rejected_without_blocked_guardrail_count = 0
     other_unblocked_count = 0
     quotes_examined = 0
     outside_window_count = 0
@@ -96,6 +110,7 @@ def evaluate_quote_protection_from_records(
     blocked_below_cost_items = []
     overridden_items = []
     clean_approved_items = []
+    rejected_items = []
 
     for q in quotes or []:
         qid = int(q["id"])
@@ -140,6 +155,23 @@ def evaluate_quote_protection_from_records(
                 "is_protected": False,
                 "shortfall_display": quantize_money_half_up(shortfall_dec),
                 "loss_amount_display": quantize_money_half_up(loss_dec),
+                "decided_at": q.get("decided_at"),
+            })
+        elif status == "REJECTED":
+            # Explicitly rejected quotes are tracked separately; rejection reason is not recorded.
+            rejected_count += 1
+            was_blocked = guardrail_status in ("BLOCKED_BELOW_MIN_MARGIN", "BLOCKED_BELOW_COST")
+            if was_blocked:
+                rejected_with_blocked_guardrail_count += 1
+            else:
+                rejected_without_blocked_guardrail_count += 1
+            rejected_items.append({
+                "quote_id": qid,
+                "material": q.get("material"),
+                "status": status,
+                "guardrail_status": guardrail_status,
+                "had_blocked_guardrail": was_blocked,
+                "counted_as_unoverridden_blocked": False,
                 "decided_at": q.get("decided_at"),
             })
         elif guardrail_status == "BLOCKED_BELOW_MIN_MARGIN":
@@ -187,6 +219,7 @@ def evaluate_quote_protection_from_records(
     return {
         "reporting_period_days": period_days,
         "limitation": QUOTE_PROTECTION_LIMITATION,
+        "rejected_quote_policy": QUOTE_PROTECTION_REJECTED_POLICY,
         "evidence_basis": "PERSISTED_CUSTOMER_QUOTES_AND_OVERRIDES_ONLY",
         "quotes_examined": quotes_examined,
         "outside_window_count": outside_window_count,
@@ -228,6 +261,13 @@ def evaluate_quote_protection_from_records(
                 "count": clean_approved_count,
                 "internal_approval_only": True,
                 "items": clean_approved_items,
+            },
+            "rejected_quotes": {
+                "count": rejected_count,
+                "with_blocked_guardrail_count": rejected_with_blocked_guardrail_count,
+                "without_blocked_guardrail_count": rejected_without_blocked_guardrail_count,
+                "counted_as_unoverridden_blocked": False,
+                "items": rejected_items,
             },
         },
         "other_non_blocked_count": other_unblocked_count,
@@ -335,35 +375,64 @@ def evaluate_quote_spread_from_records(
             payload_or_detail["unit"],
             payload_or_detail["gst_basis"],
         )
+        created_ts = _parse_utc_timestamp(row.get("quotation_created_at"))
         buckets[bucket_key].append({
             **payload_or_detail,
             "created_at": row.get("quotation_created_at"),
+            "created_at_utc": created_ts,
         })
 
     qualifying_groups = []
     single_supplier_groups = []
 
     for (mat_key, spec_tuple, unit, gst_basis), items in sorted(buckets.items()):
-        distinct_suppliers = {item["supplier_id"] for item in items}
-        if len(distinct_suppliers) < 2:
+        # Deduplicate within the eligible candidate pool: retain at most ONE quotation
+        # per distinct supplier, selecting the latest eligible quotation by
+        # (created_at_utc DESC, quotation_id DESC).
+        latest_by_supplier = {}
+        superseded_quotes = []
+        items_newest_first = sorted(
+            items,
+            key=lambda x: (
+                x["created_at_utc"] if x["created_at_utc"] is not None else datetime.min,
+                int(x["quotation_id"]),
+            ),
+            reverse=True,
+        )
+        for item in items_newest_first:
+            sup_id = item["supplier_id"]
+            if sup_id not in latest_by_supplier:
+                latest_by_supplier[sup_id] = item
+            else:
+                superseded_quotes.append({
+                    "quotation_id": item["quotation_id"],
+                    "supplier_id": sup_id,
+                    "created_at": item.get("created_at"),
+                    "superseded_by_quotation_id": latest_by_supplier[sup_id]["quotation_id"],
+                    "reason": REASON_OLDER_SUPPLIER_QUOTE_SUPERSEDED,
+                })
+
+        selected_items = list(latest_by_supplier.values())
+        if len(selected_items) < 2:
             single_supplier_groups.append({
                 "normalized_material": mat_key,
                 "spec_tokens": list(spec_tuple),
                 "gst_basis_label": items[0]["gst_basis_label"],
-                "distinct_supplier_count": len(distinct_suppliers),
-                "quote_count": len(items),
+                "distinct_supplier_count": len(selected_items),
+                "quote_count": len(selected_items),
+                "eligible_pool_quotes_count": len(items),
                 "reason": REASON_SINGLE_SUPPLIER_ONLY,
             })
             continue
 
         ordered = sorted(
-            items,
+            selected_items,
             key=lambda x: (x["landed_rate_per_kg"], x["landed_total"], x["quotation_id"]),
         )
         lowest = ordered[0]
         highest = ordered[-1]
         spread_exact = highest["landed_rate_per_kg"] - lowest["landed_rate_per_kg"]
-        distinct_rates = sorted({quantize_money_half_up(x["landed_rate_per_kg"]) for x in items})
+        distinct_rates = sorted({quantize_money_half_up(x["landed_rate_per_kg"]) for x in selected_items})
 
         qualifying_groups.append({
             "label": QUOTE_SPREAD_LABEL,
@@ -371,8 +440,21 @@ def evaluate_quote_spread_from_records(
             "spec_tokens": list(spec_tuple),
             "unit": unit,
             "gst_basis_label": lowest["gst_basis_label"],
-            "distinct_supplier_count": len(distinct_suppliers),
-            "quote_count": len(items),
+            "distinct_supplier_count": len(selected_items),
+            "quote_count": len(selected_items),
+            "eligible_pool_quotes_count": len(items),
+            "superseded_supplier_quotes_count": len(superseded_quotes),
+            "superseded_supplier_quotes": superseded_quotes,
+            "selected_quotes": [
+                {
+                    "quotation_id": x["quotation_id"],
+                    "supplier_id": x["supplier_id"],
+                    "supplier_label": x["supplier_label"],
+                    "created_at": x.get("created_at"),
+                    "landed_rate_per_kg_display": quantize_money_half_up(x["landed_rate_per_kg"]),
+                }
+                for x in ordered
+            ],
             "distinct_rate_levels_count": len(distinct_rates),
             "distinct_rates_display": distinct_rates,
             "min_landed_rate_per_kg": lowest["landed_rate_per_kg"],
@@ -394,6 +476,7 @@ def evaluate_quote_spread_from_records(
         "status": "OK" if has_qualifying else "NOT_ENOUGH_HISTORY",
         "user_summary": QUOTE_SPREAD_LABEL if has_qualifying else "Not enough history",
         "label": QUOTE_SPREAD_LABEL,
+        "selection_policy": QUOTE_SPREAD_SELECTION_POLICY,
         "reporting_period_days": period_days,
         "total_quotations_examined": len(records or []),
         "eligible_quotations_count": eligible_quotes_count,
