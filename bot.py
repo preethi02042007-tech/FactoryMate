@@ -91,6 +91,14 @@ from enquiry.service import (
     get_enquiry_by_id,
     update_enquiry_question_by_number,
 )
+from savings import (
+    DEFAULT_BASELINE_LOOKBACK_DAYS,
+    DEFAULT_REPORTING_PERIOD_DAYS,
+    MAX_PERIOD_DAYS,
+    MIN_PERIOD_DAYS,
+    generate_telegram_savings_report,
+    validate_period_days,
+)
 
 
 # CONFIGURATION
@@ -2357,7 +2365,7 @@ async def start(update, context):
         "/enquiry, /approvequestions, /editquestions, /cancelenquiry\n"
         "/rfq, /confirmrfq, /retryrfq <id>, /cancelrfq, /rfqs\n"
         "/registersupplier, /linksupplier, /confirmsupplier, /cancelsupplier\n"
-        "/compare <material>, /pricehistory [material]\n"
+        "/compare <material>, /pricehistory [material], /savings [days]\n"
         "/propose <quotation_id>, /pending, /approve <id>, /reject <id>, /decisions"
     )
 
@@ -3422,6 +3430,57 @@ async def cancel_enquiry_command(update, context):
     save(chat_id, "out", "text", reply)
 
 
+async def savings_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    args = list(context.args or [])
+    if len(args) > 1:
+        reply = (
+            "Invalid period argument.\n"
+            f"Use /savings or /savings <days> ({MIN_PERIOD_DAYS} to {MAX_PERIOD_DAYS})."
+        )
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    if len(args) == 1:
+        raw_days = str(args[0]).strip()
+        if not re.fullmatch(r"\d+", raw_days):
+            reply = (
+                f"Invalid period {args[0]!r}. Provide a whole number of days "
+                f"between {MIN_PERIOD_DAYS} and {MAX_PERIOD_DAYS} (example: /savings 90)."
+            )
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+        try:
+            period_days = validate_period_days(int(raw_days), label="reporting_period_days")
+        except ValueError as error:
+            reply = (
+                f"Invalid period: {error}. "
+                f"Provide an integer between {MIN_PERIOD_DAYS} and {MAX_PERIOD_DAYS}."
+            )
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
+    else:
+        period_days = DEFAULT_REPORTING_PERIOD_DAYS
+
+    try:
+        reply = generate_telegram_savings_report(
+            reporting_period_days=period_days,
+            baseline_lookback_days=DEFAULT_BASELINE_LOOKBACK_DAYS,
+        )
+    except Exception as error:
+        logging.exception("Error generating /savings report: %s", error)
+        reply = f"Could not generate savings report: {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
 # SHARED COMMAND REGISTRY & ON_TEXT SLASH FALLBACK
 
 
@@ -3458,6 +3517,7 @@ def _get_command_handlers():
         ("approvequestions", approve_questions_command),
         ("editquestions", edit_questions_command),
         ("cancelenquiry", cancel_enquiry_command),
+        ("savings", savings_command),
     )
 
 

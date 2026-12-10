@@ -19,12 +19,16 @@ from decimal import Decimal
 
 from quote_parser import extract_material_spec_tokens, normalize_material_key
 from savings.engine import (
+    DEFAULT_BASELINE_LOOKBACK_DAYS,
+    DEFAULT_REPORTING_PERIOD_DAYS,
     REASON_UNMATCHED_MATERIAL_OR_SPECS,
     ZERO,
     _parse_utc_timestamp,
     _to_finite_decimal,
+    calculate_procurement_savings,
     calculate_quotation_landed_cost_decimal,
     quantize_money_half_up,
+    serialize_decimal_safe,
     validate_period_days,
 )
 from savings.reader import (
@@ -33,11 +37,14 @@ from savings.reader import (
 )
 
 QUOTE_PROTECTION_LIMITATION = "Blocked quotes later repriced in place are not recorded."
+REJECTED_QUOTE_LABEL = "Rejected by owner (reason not recorded)"
 QUOTE_PROTECTION_REJECTED_POLICY = (
     "Quotes with status='REJECTED' are reported separately under rejected_quotes "
     "rather than unoverridden blocked categories because customer_quotes does not record rejection reasons."
 )
 QUOTE_SPREAD_LABEL = "Quote spread only, not savings."
+TELEGRAM_MAX_MESSAGE_CHARS = 4096
+TELEGRAM_MAX_LIST_ITEMS = 5
 QUOTE_SPREAD_SELECTION_POLICY = (
     "Only eligible quotations enter the candidate pool; ineligible quotations are excluded upfront "
     "and cannot replace an eligible quotation or enter the spread. Within each compatible group, "
@@ -264,6 +271,7 @@ def evaluate_quote_protection_from_records(
             },
             "rejected_quotes": {
                 "count": rejected_count,
+                "label": REJECTED_QUOTE_LABEL,
                 "with_blocked_guardrail_count": rejected_with_blocked_guardrail_count,
                 "without_blocked_guardrail_count": rejected_without_blocked_guardrail_count,
                 "counted_as_unoverridden_blocked": False,
@@ -507,4 +515,251 @@ def get_quote_spread_summary(
         specifications=specifications,
         reporting_period_days=reporting_period_days,
         as_of=as_of,
+    )
+
+
+def _inline_text(value, *, max_len=60, default="Unknown"):
+    text = " ".join(str(value or "").split())
+    if not text:
+        return default
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 3].rstrip() + "..."
+
+
+def _append_capped_lines(target_lines, item_lines, *, max_items=TELEGRAM_MAX_LIST_ITEMS):
+    if not item_lines:
+        return
+    shown = item_lines[:max_items]
+    target_lines.extend(shown)
+    remaining = len(item_lines) - len(shown)
+    if remaining > 0:
+        target_lines.append(f"  ... and {remaining} more")
+
+
+def _fit_telegram_message_limit(text, *, max_chars=TELEGRAM_MAX_MESSAGE_CHARS):
+    """Ensure the formatted Telegram message always stays strictly below 4096 characters."""
+
+    if len(text) < max_chars:
+        return text
+    # Drop detail bullet lines first (those indented by 2 spaces) so required summaries and disclaimers stay intact.
+    lines = text.splitlines()
+    compact_lines = [line for line in lines if not line.startswith("  - ")]
+    compact = "\n".join(compact_lines)
+    if len(compact) < max_chars:
+        return compact
+    cutoff = max_chars - 24
+    return compact[:cutoff].rstrip() + "\n... (truncated)"
+
+
+def format_savings_telegram_report(
+    procurement_summary,
+    protection_summary,
+    spread_summary,
+    *,
+    reporting_period_days=DEFAULT_REPORTING_PERIOD_DAYS,
+    baseline_lookback_days=DEFAULT_BASELINE_LOOKBACK_DAYS,
+    max_items=TELEGRAM_MAX_LIST_ITEMS,
+):
+    """Format read-only savings, quote protection, and quote spread summaries for Telegram."""
+
+    period_days = validate_period_days(reporting_period_days, label="reporting_period_days")
+    lookback_days = validate_period_days(baseline_lookback_days, label="baseline_lookback_days")
+
+    proc = serialize_decimal_safe(procurement_summary or {})
+    prot = serialize_decimal_safe(protection_summary or {})
+    spr = serialize_decimal_safe(spread_summary or {})
+
+    lines = [
+        "FACTORYMATE SAVINGS & PROTECTION REPORT",
+        f"Window: Last {period_days} days (Baseline look-back: {lookback_days} days)",
+        "",
+        "1. PROCUREMENT SAVINGS (OWNER APPROVAL ONLY)",
+        "Note: Based on owner approval only, not confirmed purchase, invoice, or delivery.",
+    ]
+
+    if proc.get("status") != "OK":
+        lines.append("Status: Not enough history")
+        lines.append(
+            f"Approved decisions examined: {proc.get('actual_approved_decisions_examined', 0)} | "
+            f"Eligible pairs: 0 | Excluded: {proc.get('excluded_records_count', 0)}"
+        )
+    else:
+        lines.append(f"Saving at approval (net): Rs {proc.get('net_saving_display', '0.00')}")
+        lines.append(f"Gross savings at approval: Rs {proc.get('gross_savings_display', '0.00')}")
+        lines.append(f"Price increases at approval: Rs {proc.get('price_increases_display', '0.00')}")
+        lines.append(
+            f"Eligible pairs: {proc.get('eligible_pairs_count', 0)} | "
+            f"Baseline-only: {proc.get('baseline_only_decisions_count', 0)} | "
+            f"Excluded: {proc.get('excluded_records_count', 0)}"
+        )
+        pair_lines = []
+        for pair in proc.get("pairs", []):
+            actual = pair.get("actual") or {}
+            deriv = pair.get("derivation") or {}
+            mat = _inline_text(actual.get("material"), max_len=40)
+            sup = _inline_text(actual.get("supplier_label"), max_len=32, default="Supplier")
+            pair_lines.append(
+                f"  - {mat} ({sup}): Saving at approval Rs {deriv.get('saving_at_approval_display', '0.00')} "
+                f"[{deriv.get('direction', 'UNCHANGED')}] "
+                f"(Base Rs {deriv.get('baseline_landed_rate_per_kg_display', '0.00')}/kg -> "
+                f"Actual Rs {deriv.get('actual_landed_rate_per_kg_display', '0.00')}/kg "
+                f"x {deriv.get('actual_quantity_kg_display', '0.00')} kg)"
+            )
+        _append_capped_lines(lines, pair_lines, max_items=max_items)
+
+    lines.extend([
+        "",
+        "2. CUSTOMER QUOTE PROTECTION",
+    ])
+
+    cats = prot.get("categories") or {}
+    min_cat = cats.get("blocked_below_min_margin_not_overridden") or {}
+    cost_cat = cats.get("blocked_below_cost_not_overridden") or {}
+    ovr_cat = cats.get("overridden_quotes") or {}
+    clean_cat = cats.get("clean_approved_quotes") or {}
+    rej_cat = cats.get("rejected_quotes") or {}
+
+    lines.append(
+        f"- Blocked below minimum margin (not overridden): {min_cat.get('count', 0)} | "
+        f"Flagged shortfall: Rs {min_cat.get('flagged_shortfall_display', '0.00')}"
+    )
+    _append_capped_lines(
+        lines,
+        [
+            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
+            f"flagged shortfall Rs {item.get('flagged_shortfall_display', '0.00')}"
+            for item in (min_cat.get("items") or [])
+        ],
+        max_items=max_items,
+    )
+
+    lines.append(
+        f"- Blocked below cost (not overridden): {cost_cat.get('count', 0)} | "
+        f"Flagged loss: Rs {cost_cat.get('flagged_loss_display', '0.00')} | "
+        f"Flagged shortfall: Rs {cost_cat.get('flagged_shortfall_display', '0.00')}"
+    )
+    _append_capped_lines(
+        lines,
+        [
+            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
+            f"flagged loss Rs {item.get('flagged_loss_display', '0.00')}, "
+            f"flagged shortfall Rs {item.get('flagged_shortfall_display', '0.00')}"
+            for item in (cost_cat.get("items") or [])
+        ],
+        max_items=max_items,
+    )
+
+    lines.append(
+        f"- Overridden quotes (not counted as flagged/protected): {ovr_cat.get('count', 0)} "
+        f"(below-min: {ovr_cat.get('below_min_margin_count', 0)}, "
+        f"below-cost: {ovr_cat.get('below_cost_count', 0)}) | "
+        f"Override shortfall: Rs {ovr_cat.get('shortfall_total_display', '0.00')}, "
+        f"loss: Rs {ovr_cat.get('loss_total_display', '0.00')}"
+    )
+    _append_capped_lines(
+        lines,
+        [
+            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
+            f"overridden (shortfall Rs {item.get('shortfall_display', '0.00')}, "
+            f"loss Rs {item.get('loss_amount_display', '0.00')})"
+            for item in (ovr_cat.get("items") or [])
+        ],
+        max_items=max_items,
+    )
+
+    lines.append(
+        f"- Clean approved quotes (internal approval only): {clean_cat.get('count', 0)}"
+    )
+    _append_capped_lines(
+        lines,
+        [
+            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
+            f"proposed Rs {item.get('proposed_price_display', '0.00')}"
+            for item in (clean_cat.get("items") or [])
+        ],
+        max_items=max_items,
+    )
+
+    rej_label = rej_cat.get("label") or REJECTED_QUOTE_LABEL
+    lines.append(
+        f"- {rej_label}: {rej_cat.get('count', 0)} "
+        f"(blocked-guardrail: {rej_cat.get('with_blocked_guardrail_count', 0)}, "
+        f"other: {rej_cat.get('without_blocked_guardrail_count', 0)})"
+    )
+    _append_capped_lines(
+        lines,
+        [
+            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
+            f"{REJECTED_QUOTE_LABEL}"
+            for item in (rej_cat.get("items") or [])
+        ],
+        max_items=max_items,
+    )
+
+    lines.append(f"Limitation: {prot.get('limitation') or QUOTE_PROTECTION_LIMITATION}")
+
+    lines.extend([
+        "",
+        "3. SUPPLIER QUOTE SPREAD",
+    ])
+    if spr.get("status") != "OK":
+        lines.append("Status: Not enough history")
+        lines.append(f"Note: {spr.get('label') or QUOTE_SPREAD_LABEL}")
+    else:
+        lines.append(f"Note: {spr.get('label') or QUOTE_SPREAD_LABEL}")
+        lines.append(
+            f"Qualifying groups: {spr.get('qualifying_groups_count', 0)} | "
+            f"Excluded quotations: {spr.get('excluded_quotations_count', 0)}"
+        )
+        group_lines = []
+        for group in spr.get("groups", []):
+            mat = _inline_text(group.get("normalized_material"), max_len=40)
+            specs = _inline_text(", ".join(group.get("spec_tokens") or []), max_len=30, default="-")
+            group_lines.append(
+                f"  - {mat} [{specs}] ({group.get('gst_basis_label')}): "
+                f"Rs {group.get('min_landed_rate_per_kg_display', '0.00')}/kg to "
+                f"Rs {group.get('max_landed_rate_per_kg_display', '0.00')}/kg "
+                f"(spread Rs {group.get('spread_per_kg_display', '0.00')}/kg, "
+                f"{group.get('distinct_supplier_count', 0)} suppliers)"
+            )
+        _append_capped_lines(lines, group_lines, max_items=max_items)
+
+    return _fit_telegram_message_limit("\n".join(lines).strip())
+
+
+def generate_telegram_savings_report(
+    *,
+    reporting_period_days=DEFAULT_REPORTING_PERIOD_DAYS,
+    baseline_lookback_days=DEFAULT_BASELINE_LOOKBACK_DAYS,
+    as_of=None,
+    db_path=None,
+):
+    """Read-only entrypoint producing the formatted Telegram savings report text."""
+
+    period_days = validate_period_days(reporting_period_days, label="reporting_period_days")
+    lookback_days = validate_period_days(baseline_lookback_days, label="baseline_lookback_days")
+
+    proc = calculate_procurement_savings(
+        reporting_period_days=period_days,
+        baseline_lookback_days=lookback_days,
+        as_of=as_of,
+        db_path=db_path,
+    )
+    prot = get_quote_protection_summary(
+        reporting_period_days=period_days,
+        as_of=as_of,
+        db_path=db_path,
+    )
+    spr = get_quote_spread_summary(
+        reporting_period_days=period_days,
+        as_of=as_of,
+        db_path=db_path,
+    )
+    return format_savings_telegram_report(
+        proc,
+        prot,
+        spr,
+        reporting_period_days=period_days,
+        baseline_lookback_days=lookback_days,
     )

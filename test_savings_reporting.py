@@ -22,6 +22,8 @@ from savings.reporting import (
     REASON_OLDER_SUPPLIER_QUOTE_SUPERSEDED,
     REASON_OUTSIDE_REPORTING_WINDOW,
     REASON_SINGLE_SUPPLIER_ONLY,
+    REJECTED_QUOTE_LABEL,
+    format_savings_telegram_report,
     get_quote_protection_summary,
     get_quote_spread_summary,
 )
@@ -109,6 +111,7 @@ def _insert_customer_quote(
     actual_margin_pct="9.09",
     shortfall="764.71",
     loss_amount="0.00",
+    min_margin_pct="15.00",
     guardrail_status="BLOCKED_BELOW_MIN_MARGIN",
     status="BLOCKED_BELOW_MIN_MARGIN",
     decided_at=None,
@@ -128,7 +131,7 @@ def _insert_customer_quote(
             ) VALUES (
                 ?, ?, '100.00', '5.00',
                 '70.00', '250.00', '60.00',
-                '5.00', '2.00', '25.00', '15.00',
+                '5.00', '2.00', '25.00', ?,
                 '7000.00', '350.00', '1250.00', '300.00', '178.00',
                 ?, ?, ?,
                 ?, ?, ?, ?,
@@ -138,6 +141,7 @@ def _insert_customer_quote(
             (
                 owner_telegram_id,
                 material,
+                min_margin_pct,
                 total_cost,
                 suggested_price,
                 minimum_safe_price,
@@ -343,6 +347,7 @@ def test_11_blocked_below_cost_quote_classified_correctly(tmp_path, monkeypatch)
     _insert_customer_quote(
         db,
         total_cost="6000.00",
+        min_margin_pct="10.00",
         minimum_safe_price="6666.67",
         proposed_price="5000.00",
         actual_margin_pct="-20.00",
@@ -728,3 +733,44 @@ def test_24_quote_spread_material_and_specification_filters(tmp_path, monkeypatc
     assert res_ss["qualifying_groups_count"] == 1
     assert res_ss["groups"][0]["normalized_material"] == "stainless steel"
     assert res_ss["groups"][0]["spread_per_kg_display"] == Decimal("20.00")
+
+
+def test_25_rejected_quote_exact_wording_and_no_loss_prevention_claims(tmp_path, monkeypatch):
+    """Commit 3 pre-req: exact 'Rejected by owner (reason not recorded)' wording without misleading claims."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    _insert_customer_quote(
+        db,
+        material="Mild Steel Flange",
+        total_cost="6000.00",
+        min_margin_pct="10.00",
+        minimum_safe_price="6666.67",
+        proposed_price="5000.00",
+        actual_margin_pct="-20.00",
+        shortfall="1666.67",
+        loss_amount="1000.00",
+        guardrail_status="BLOCKED_BELOW_COST",
+        status="REJECTED",
+        decided_at="2026-12-09 15:00:00",
+    )
+
+    prot = get_quote_protection_summary(as_of=AS_OF_FIXED)
+    rej = prot["categories"]["rejected_quotes"]
+    assert rej["count"] == 1
+    assert rej["label"] == REJECTED_QUOTE_LABEL
+    assert rej["label"] == "Rejected by owner (reason not recorded)"
+    assert prot["categories"]["blocked_below_cost_not_overridden"]["count"] == 0
+    assert prot["categories"]["blocked_below_min_margin_not_overridden"]["count"] == 0
+
+    rendered = format_savings_telegram_report(
+        {"status": "NOT_ENOUGH_HISTORY", "actual_approved_decisions_examined": 0, "excluded_records_count": 0},
+        prot,
+        {"status": "NOT_ENOUGH_HISTORY", "label": QUOTE_SPREAD_LABEL},
+    )
+    assert "Rejected by owner (reason not recorded): 1" in rendered
+    assert "Blocked quotes later repriced in place are not recorded." in rendered
+    lower_rendered = rendered.lower()
+    assert "prevented a loss" not in lower_rendered
+    assert "avoided" not in lower_rendered
+    assert "loss saved" not in lower_rendered
+    assert "amount saved" not in lower_rendered
