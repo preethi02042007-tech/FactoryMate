@@ -482,6 +482,11 @@ async def on_text(update, context):
     chat_id = m.chat_id
     message_text = m.text.strip()
 
+    if message_text.startswith("/"):
+        handled_cmd = await _dispatch_fallback_slash_command(update, context, message_text)
+        if handled_cmd:
+            return
+
     save(chat_id, "in", "text", message_text)
 
     # Handle active /newquote customer quoting flow (owner only).
@@ -2339,6 +2344,24 @@ async def start(update, context):
 # OWNER CUSTOMER QUOTING, SETTINGS & GUARDRAIL COMMANDS
 
 
+def _format_discrepancy_prompt(fields, qty_res):
+    explicit_disp = quantize_money(qty_res["explicit_quantity_kg"])
+    derived_disp = quantize_money(qty_res["derived_quantity_kg"])
+    return (
+        "QUANTITY DISCREPANCY DETECTED (> 1% difference)\n\n"
+        f"- Material: {fields.get('material') or 'Missing'}\n"
+        f"- Explicit quantity: {explicit_disp} kg\n"
+        f"- Derived from pieces ({fields['quantity_pieces']} x {fields['unit_weight_kg']} kg): "
+        f"{derived_disp} kg\n"
+        f"- Difference: {qty_res['difference_pct']}%\n\n"
+        "Normal confirmation, landed-rate lookup, and calculation are paused until resolved.\n"
+        "Reply with the correct quantity in kg:\n"
+        f"- Type a number in kg (e.g. {explicit_disp} or {derived_disp})\n"
+        f"- Or reply EXPLICIT ({explicit_disp} kg) / DERIVED ({derived_disp} kg)\n"
+        "Use /cancelnewquote to cancel."
+    )
+
+
 def _begin_newquote_extraction(context, description_text, gemini_call=None):
     extraction = extract_job_details(description_text, gemini_call=gemini_call)
     if extraction["fallback_to_manual"]:
@@ -2360,11 +2383,32 @@ def _begin_newquote_extraction(context, description_text, gemini_call=None):
             "Enter material name (for example: Mild Steel Sheet), or /cancelnewquote:"
         )
 
+    fields = extraction["fields"]
+    try:
+        qty_res = resolve_quantity_kg(fields)
+    except (ValueError, TypeError) as error:
+        logging.warning("Quantity consistency check failed during /newquote extraction: %s", error)
+        qty_res = {}
+
+    if qty_res.get("has_discrepancy"):
+        logging.info(
+            "Entering resolve_quantity_discrepancy state (explicit=%s, derived=%s, diff=%s%%).",
+            qty_res.get("explicit_quantity_kg"),
+            qty_res.get("derived_quantity_kg"),
+            qty_res.get("difference_pct"),
+        )
+        context.user_data["newquote_state"] = {
+            "step": "resolve_quantity_discrepancy",
+            "fields": fields,
+            "quantity_discrepancy": qty_res,
+        }
+        return _format_discrepancy_prompt(fields, qty_res)
+
     context.user_data["newquote_state"] = {
         "step": "confirm_extracted",
-        "fields": extraction["fields"],
+        "fields": fields,
     }
-    return format_extracted_job_confirmation(extraction["fields"])
+    return format_extracted_job_confirmation(fields)
 
 
 def _format_quote_breakdown(quote):
@@ -2409,20 +2453,7 @@ def _prompt_next_after_fields(context, state):
         if qty_res.get("has_discrepancy"):
             state["step"] = "resolve_quantity_discrepancy"
             state["quantity_discrepancy"] = qty_res
-            explicit_disp = quantize_money(qty_res["explicit_quantity_kg"])
-            derived_disp = quantize_money(qty_res["derived_quantity_kg"])
-            return (
-                "QUANTITY DISCREPANCY DETECTED (> 1% difference)\n\n"
-                f"- Explicit quantity: {explicit_disp} kg\n"
-                f"- Derived from pieces ({fields['quantity_pieces']} x {fields['unit_weight_kg']} kg): "
-                f"{derived_disp} kg\n"
-                f"- Difference: {qty_res['difference_pct']}%\n\n"
-                "Calculation is paused until you confirm which quantity in kg is correct:\n"
-                f"- Reply EXPLICIT to use {explicit_disp} kg\n"
-                f"- Reply DERIVED to use {derived_disp} kg\n"
-                "- Or enter an exact quantity in kg (e.g. 75)\n"
-                "Use /cancelnewquote to cancel."
-            )
+            return _format_discrepancy_prompt(fields, qty_res)
         if qty_res["derived"]:
             fields["quantity_kg"] = qty_res["quantity_kg"]
         elif qty_res["needs_unit_weight"]:
@@ -2590,6 +2621,11 @@ async def _handle_newquote_text(update, context, message_text):
                 reply = _apply_field_edit(state["fields"], message_text)
                 state.pop("quantity_discrepancy_resolved", None)
                 state.pop("quantity_discrepancy", None)
+                qty_res = resolve_quantity_kg(state["fields"])
+                if qty_res.get("has_discrepancy"):
+                    state["step"] = "resolve_quantity_discrepancy"
+                    state["quantity_discrepancy"] = qty_res
+                    reply = _format_discrepancy_prompt(state["fields"], qty_res)
             except ValueError as error:
                 reply = f"Invalid field value: {error}"
         else:
@@ -2611,15 +2647,15 @@ async def _handle_newquote_text(update, context, message_text):
             state["fields"]["quantity_kg"] = chosen
             state["quantity_discrepancy_resolved"] = True
             state.pop("quantity_discrepancy", None)
-            reply = _prompt_next_after_fields(context, state)
-        except ValueError:
+            next_reply = _prompt_next_after_fields(context, state)
+            reply = f"Quantity confirmed as {quantize_money(chosen)} kg.\n\n{next_reply}"
+        except (ValueError, TypeError) as error:
             explicit_disp = quantize_money(disc["explicit_quantity_kg"])
             derived_disp = quantize_money(disc["derived_quantity_kg"])
             reply = (
-                "Discrepancy not yet resolved. Please choose:\n"
-                f"- EXPLICIT ({explicit_disp} kg)\n"
-                f"- DERIVED ({derived_disp} kg)\n"
-                "- Or enter a positive quantity in kg."
+                f"Invalid quantity input ({error}). Your quote draft is still active.\n\n"
+                "Please reply with a positive number in kg (for example: 100 or 80.5), "
+                f"EXPLICIT ({explicit_disp} kg), DERIVED ({derived_disp} kg), or /cancelnewquote."
             )
 
     elif step in (
@@ -2777,6 +2813,10 @@ async def _handle_newquote_text(update, context, message_text):
                 f"Quote #{quote_id} is awaiting your approval.\n"
                 f"Reply APPROVE, REJECT, or use /approvequote {quote_id} / /rejectquote {quote_id}."
             )
+
+    else:
+        context.user_data.pop("newquote_state", None)
+        reply = "Customer quote draft reset due to unexpected state. Send /newquote to start again."
 
     if reply is not None:
         await m.reply_text(reply)
@@ -2987,6 +3027,71 @@ async def reject_customer_quote_command(update, context):
     await update.message.reply_text(reply)
 
 
+# SHARED COMMAND REGISTRY & ON_TEXT SLASH FALLBACK
+
+
+def _get_command_handlers():
+    return (
+        ("start", start),
+        ("myid", my_id),
+        ("cancelquote", cancel_quote),
+        ("completequote", complete_quote_command),
+        ("rfq", rfq_command),
+        ("confirmrfq", confirm_rfq_command),
+        ("retryrfq", retry_rfq_command),
+        ("cancelrfq", cancel_rfq_command),
+        ("rfqs", list_rfqs_command),
+        ("registersupplier", register_supplier_command),
+        ("linksupplier", link_supplier_command),
+        ("confirmsupplier", confirm_supplier_command),
+        ("cancelsupplier", cancel_supplier_command),
+        ("compare", compare_command),
+        ("pricehistory", price_history_command),
+        ("propose", propose_command),
+        ("pending", pending_decisions_command),
+        ("approve", approve_command),
+        ("reject", reject_command),
+        ("decisions", decisions_command),
+        ("settings", settings_command),
+        ("setmargin", setmargin_command),
+        ("newquote", newquote_command),
+        ("cancelnewquote", cancel_newquote_command),
+        ("override", override_quote_command),
+        ("approvequote", approve_customer_quote_command),
+        ("rejectquote", reject_customer_quote_command),
+    )
+
+
+async def _dispatch_fallback_slash_command(update, context, message_text):
+    """Handle slash commands delivered as plain text (e.g. missing BOT_COMMAND entity or leading space)."""
+
+    tokens = message_text.split()
+    if not tokens or not tokens[0].startswith("/"):
+        return False
+
+    cmd_name = tokens[0][1:].split("@", 1)[0].strip().lower()
+    if not cmd_name:
+        return False
+
+    handler_map = dict(_get_command_handlers())
+    handler = handler_map.get(cmd_name)
+    if handler is not None:
+        logging.warning(
+            "Dispatching /%s via on_text fallback (missing BOT_COMMAND entity or leading whitespace).",
+            cmd_name,
+        )
+        context.args = tokens[1:]
+        await handler(update, context)
+        return True
+
+    chat_id = update.effective_chat.id
+    save(chat_id, "in", "text", message_text)
+    reply = f"Unknown command '/{cmd_name}'. Send /start to see available commands."
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+    return True
+
+
 # START TELEGRAM BOT
 
 def build_application():
@@ -2998,38 +3103,8 @@ def build_application():
 
     application = ApplicationBuilder().token(token).build()
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("myid", my_id))
-    application.add_handler(CommandHandler("cancelquote", cancel_quote))
-    application.add_handler(CommandHandler("completequote", complete_quote_command))
-
-    application.add_handler(CommandHandler("rfq", rfq_command))
-    application.add_handler(CommandHandler("confirmrfq", confirm_rfq_command))
-    application.add_handler(CommandHandler("retryrfq", retry_rfq_command))
-    application.add_handler(CommandHandler("cancelrfq", cancel_rfq_command))
-    application.add_handler(CommandHandler("rfqs", list_rfqs_command))
-
-    application.add_handler(CommandHandler("registersupplier", register_supplier_command))
-    application.add_handler(CommandHandler("linksupplier", link_supplier_command))
-    application.add_handler(CommandHandler("confirmsupplier", confirm_supplier_command))
-    application.add_handler(CommandHandler("cancelsupplier", cancel_supplier_command))
-
-    application.add_handler(CommandHandler("compare", compare_command))
-    application.add_handler(CommandHandler("pricehistory", price_history_command))
-
-    application.add_handler(CommandHandler("propose", propose_command))
-    application.add_handler(CommandHandler("pending", pending_decisions_command))
-    application.add_handler(CommandHandler("approve", approve_command))
-    application.add_handler(CommandHandler("reject", reject_command))
-    application.add_handler(CommandHandler("decisions", decisions_command))
-
-    application.add_handler(CommandHandler("settings", settings_command))
-    application.add_handler(CommandHandler("setmargin", setmargin_command))
-    application.add_handler(CommandHandler("newquote", newquote_command))
-    application.add_handler(CommandHandler("cancelnewquote", cancel_newquote_command))
-    application.add_handler(CommandHandler("override", override_quote_command))
-    application.add_handler(CommandHandler("approvequote", approve_customer_quote_command))
-    application.add_handler(CommandHandler("rejectquote", reject_customer_quote_command))
+    for cmd_name, callback in _get_command_handlers():
+        application.add_handler(CommandHandler(cmd_name, callback))
 
     application.add_handler(
         MessageHandler(

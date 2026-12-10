@@ -1093,45 +1093,256 @@ def test_quantity_discrepancy_over_1_percent_and_within_1_percent():
 
 
 def test_telegram_newquote_blocks_on_quantity_discrepancy_until_resolved(tmp_path, monkeypatch):
-    """Telegram /newquote shows both values, blocks calculation on >1% mismatch, and proceeds only after choice."""
+    """Live bug regression: /newquote immediately pauses on >1% mismatch before confirmation, lookup, or calculation."""
 
     _setup_temp_db(tmp_path, monkeypatch)
     monkeypatch.setattr(
         "quoting.extractor._default_gemini_call",
         lambda prompt: (
-            '{"material": "Mild Steel Sheet", "quantity_kg": 100, '
+            '{"material": "Mild Steel", "quantity_kg": 100, '
             '"quantity_pieces": 200, "unit_weight_kg": 0.4, '
-            '"size_or_specs": "2mm", "hours_estimate": 8, "deadline": "Friday"}'
+            '"size_or_specs": "2mm brackets", "hours_estimate": 6, "deadline": "10 days"}'
         ),
     )
 
-    async def run():
-        ctx = _make_context(["100 kg (200 pcs at 0.4 kg/pc) Mild Steel Sheet, 8 hours"])
-        upd1, msg1 = _make_update(999001)
-        await bot.newquote_command(upd1, ctx)
-        assert "EXTRACTED JOB DETAILS" in msg1.replies[-1]
+    lookup_calls = []
+    calc_calls = []
+    orig_lookup = bot.lookup_latest_landed_material_rate
+    orig_create = bot.create_customer_quote
 
-        # Owner confirms -> blocked by >1% quantity discrepancy (100 kg vs 80 kg = 20%)
-        upd2, msg2 = _make_update(999001, text="CONFIRM")
-        await bot.on_text(upd2, ctx)
-        reply = msg2.replies[-1]
+    def spy_lookup(*args, **kwargs):
+        lookup_calls.append((args, kwargs))
+        return orig_lookup(*args, **kwargs)
+
+    def spy_create(*args, **kwargs):
+        calc_calls.append((args, kwargs))
+        return orig_create(*args, **kwargs)
+
+    monkeypatch.setattr(bot, "lookup_latest_landed_material_rate", spy_lookup)
+    monkeypatch.setattr(bot, "create_customer_quote", spy_create)
+
+    async def run():
+        # Interactive /newquote followed by description text (exact live flow)
+        ctx = _make_context()
+        upd0, _ = _make_update(999001)
+        await bot.newquote_command(upd0, ctx)
+        assert ctx.user_data["newquote_state"]["step"] == "awaiting_description"
+
+        upd1, msg1 = _make_update(
+            999001,
+            text="Need 200 brackets, each about 0.4 kg, total 100 kg mild steel 2mm, 6 hours, 10 days.",
+        )
+        await bot.on_text(upd1, ctx)
+        reply = msg1.replies[-1]
         assert "QUANTITY DISCREPANCY DETECTED" in reply
+        assert "EXTRACTED JOB DETAILS" not in reply  # normal confirmation blocked
         assert "100.00 kg" in reply
         assert "80.00 kg" in reply
         assert "20.00%" in reply
         assert ctx.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
+        assert lookup_calls == []
+        assert calc_calls == []
 
-        # Invalid text does not unlock calculation
-        upd_bad, msg_bad = _make_update(999001, text="CONFIRM")
-        await bot.on_text(upd_bad, ctx)
-        assert "Discrepancy not yet resolved" in msg_bad.replies[-1]
+        # Invalid inputs rejected safely while preserving active draft and avoiding lookup/calculation
+        for bad_text in ("0", "-5", "abc", "NaN", "Infinity", "CONFIRM"):
+            upd_bad, msg_bad = _make_update(999001, text=bad_text)
+            await bot.on_text(upd_bad, ctx)
+            assert "draft is still active" in msg_bad.replies[-1].lower()
+            assert ctx.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
+            assert lookup_calls == []
+            assert calc_calls == []
+
+        # Plain numeric "100" accepted as explicit quantity in kg and proceeds to landed rate lookup
+        upd3, msg3 = _make_update(999001, text="100")
+        await bot.on_text(upd3, ctx)
+        assert "Quantity confirmed as 100.00 kg" in msg3.replies[-1]
+        assert ctx.user_data["newquote_state"]["fields"]["quantity_kg"] == Decimal("100")
+        assert ctx.user_data["newquote_state"]["step"] == "awaiting_material_rate"
+        assert len(lookup_calls) == 1
+        assert calc_calls == []  # Still no cost calculation until material rate & adders provided
+
+    asyncio.run(run())
+
+
+def test_telegram_newquote_discrepancy_decimal_cancel_and_within_1_percent(tmp_path, monkeypatch):
+    """Verify decimal acceptance, /cancelnewquote cleanup + restart, and <=1% tolerance normal flow."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+
+    # 1) Decimal acceptance & /cancelnewquote clearing pending discrepancy state
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "Mild Steel", "quantity_kg": 100, '
+            '"quantity_pieces": 200, "unit_weight_kg": 0.4, '
+            '"size_or_specs": "2mm", "hours_estimate": 6, "deadline": "10 days"}'
+        ),
+    )
+
+    async def run_cancel_and_decimal():
+        ctx = _make_context(["Need 200 brackets 0.4kg total 100kg mild steel 2mm 6h 10d"])
+        upd1, msg1 = _make_update(999001)
+        await bot.newquote_command(upd1, ctx)
         assert ctx.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
 
-        # Owner explicitly picks DERIVED -> unlocks and advances to material rate prompt with 80.0 kg
-        upd3, msg3 = _make_update(999001, text="DERIVED")
-        await bot.on_text(upd3, ctx)
-        assert ctx.user_data["newquote_state"]["fields"]["quantity_kg"] == Decimal("80.0")
+        # Cancel clears discrepancy state completely and allows fresh /newquote
+        upd_cancel, msg_cancel = _make_update(999001)
+        await bot.cancel_newquote_command(upd_cancel, ctx)
+        assert "cancelled" in msg_cancel.replies[-1].lower()
+        assert "newquote_state" not in ctx.user_data
+
+        # Restart fresh /newquote and resolve with positive decimal 82.5
+        ctx2 = _make_context(["Need 200 brackets 0.4kg total 100kg mild steel 2mm 6h 10d"])
+        ctx2.user_data = ctx.user_data
+        upd_restart, _ = _make_update(999001)
+        await bot.newquote_command(upd_restart, ctx2)
+        assert ctx2.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
+
+        upd_dec, msg_dec = _make_update(999001, text="82.5")
+        await bot.on_text(upd_dec, ctx2)
+        assert "Quantity confirmed as 82.50 kg" in msg_dec.replies[-1]
+        assert ctx2.user_data["newquote_state"]["fields"]["quantity_kg"] == Decimal("82.5")
+        assert ctx2.user_data["newquote_state"]["step"] == "awaiting_material_rate"
+
+    asyncio.run(run_cancel_and_decimal())
+
+    # 2) Within <= 1% tolerance (100 kg explicit vs 200 * 0.502 = 100.4 kg -> 0.40%) preserves normal flow
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "Mild Steel", "quantity_kg": 100, '
+            '"quantity_pieces": 200, "unit_weight_kg": 0.502, '
+            '"size_or_specs": "2mm", "hours_estimate": 6, "deadline": "10 days"}'
+        ),
+    )
+
+    async def run_within_tolerance():
+        ctx = _make_context(["100 kg mild steel 2mm 200 pcs at 0.502kg 6h 10d"])
+        upd, msg = _make_update(999001)
+        await bot.newquote_command(upd, ctx)
+        assert "EXTRACTED JOB DETAILS" in msg.replies[-1]
+        assert "QUANTITY DISCREPANCY DETECTED" not in msg.replies[-1]
+        assert ctx.user_data["newquote_state"]["step"] == "confirm_extracted"
+        assert ctx.user_data["newquote_state"]["fields"]["quantity_kg"] == Decimal("100")
+
+    asyncio.run(run_within_tolerance())
+
+
+def test_exact_live_reproduction_payload_discrepancy_and_100_reply(tmp_path, monkeypatch):
+    """Exact reproduction of live grootbot extraction: immediate resolve_quantity_discrepancy and '100' acceptance."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "mild steel 2mm", "quantity_kg": 100, '
+            '"quantity_pieces": 200, "unit_weight_kg": 0.4, '
+            '"size_or_specs": "2mm", "hours_estimate": 6, "deadline": "10 days"}'
+        ),
+    )
+
+    async def run():
+        ctx = _make_context()
+        upd_cmd, msg_cmd = _make_update(999001, message_id=801)
+        await bot.newquote_command(upd_cmd, ctx)
+        assert "NEW CUSTOMER QUOTE" in msg_cmd.replies[-1]
+        assert ctx.user_data["newquote_state"]["step"] == "awaiting_description"
+
+        upd_desc, msg_desc = _make_update(
+            999001,
+            text="Need 200 brackets, each about 0.4 kg, total 100 kg mild steel 2mm, 6 hours, 10 days.",
+            message_id=802,
+        )
+        await bot.on_text(upd_desc, ctx)
+        bot_reply = msg_desc.replies[-1]
+        assert "QUANTITY DISCREPANCY DETECTED" in bot_reply
+        assert "100.00 kg" in bot_reply
+        assert "80.00 kg" in bot_reply
+        assert "20.00%" in bot_reply
+        assert "Reply CONFIRM to look up" not in bot_reply
+        assert ctx.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
+
+        upd_100, msg_100 = _make_update(999001, text="100", message_id=803)
+        await bot.on_text(upd_100, ctx)
+        assert "Quantity confirmed as 100.00 kg" in msg_100.replies[-1]
+        assert ctx.user_data["newquote_state"]["fields"]["quantity_kg"] == Decimal("100")
         assert ctx.user_data["newquote_state"]["step"] == "awaiting_material_rate"
-        assert "enter the material rate in rs/kg" in msg3.replies[-1].lower()
+
+    asyncio.run(run())
+
+
+def test_on_text_fallback_dispatch_and_customer_quote_priority_over_supplier(tmp_path, monkeypatch):
+    """Pasted '/newquote' without BOT_COMMAND entity routes to customer quote and beats supplier pending_quote."""
+
+    _setup_temp_db(tmp_path, monkeypatch)
+    monkeypatch.setenv("TELEGRAM_TOKEN", "123456:TEST_FAKE_TOKEN")
+    monkeypatch.setattr(
+        "quoting.extractor._default_gemini_call",
+        lambda prompt: (
+            '{"material": "mild steel 2mm", "quantity_kg": 100, '
+            '"quantity_pieces": 200, "unit_weight_kg": 0.4, '
+            '"size_or_specs": "2mm", "hours_estimate": 6, "deadline": "10 days"}'
+        ),
+    )
+
+    # 1. Verify handler priority in real Application object
+    app = bot.build_application()
+    handlers = app.handlers[0]
+    cmd_names = [
+        cmd
+        for h in handlers[:-3]
+        if hasattr(h, "commands")
+        for cmd in h.commands
+    ]
+    assert "newquote" in cmd_names
+    assert handlers[-3].callback is bot.on_text
+
+    # 2. Simulate Telegram delivering " /newquote" (or "/newquote" missing BOT_COMMAND entity) into on_text
+    async def run():
+        # Include stale supplier pending_quote to verify customer quote wins anyway
+        ctx = _make_context()
+        ctx.user_data["pending_quote"] = {
+            "quote": {"material": "Mild Steel Sheet", "quantity_kg": 0.4, "price_per_kg": None},
+            "messages": ["old abandoned msg"],
+        }
+
+        upd_slash, msg_slash = _make_update(999001, text=" /newquote", message_id=901)
+        await bot.on_text(upd_slash, ctx)
+        assert "NEW CUSTOMER QUOTE" in msg_slash.replies[-1]
+        assert "Message received and saved" not in msg_slash.replies[-1]
+        assert ctx.user_data["newquote_state"]["step"] == "awaiting_description"
+
+        # Next message goes to customer quote discrepancy flow, NOT supplier quotation handler
+        upd_job, msg_job = _make_update(
+            999001,
+            text="Need 200 brackets, each about 0.4 kg, total 100 kg mild steel 2mm, 6 hours, 10 days.",
+            message_id=902,
+        )
+        await bot.on_text(upd_job, ctx)
+        assert "QUANTITY DISCREPANCY DETECTED" in msg_job.replies[-1]
+        assert "QUOTATION DETAILS RECEIVED" not in msg_job.replies[-1]
+        assert ctx.user_data["newquote_state"]["step"] == "resolve_quantity_discrepancy"
+
+        # Reply "100" resolves customer quote cleanly
+        upd_res, msg_res = _make_update(999001, text="100", message_id=903)
+        await bot.on_text(upd_res, ctx)
+        assert "Quantity confirmed as 100.00 kg" in msg_res.replies[-1]
+        assert "QUOTATION DETAILS RECEIVED" not in msg_res.replies[-1]
+
+        # Unknown slash command never enters supplier quote parsing
+        upd_unk, msg_unk = _make_update(999001, text="/unknowncmd", message_id=904)
+        await bot.on_text(upd_unk, ctx)
+        assert "Unknown command '/unknowncmd'" in msg_unk.replies[-1]
+
+        # Normal supplier quote still works when newquote_state is not active
+        ctx.user_data.pop("pending_quote", None)
+        ctx.user_data.pop("newquote_state", None)
+        upd_sup, msg_sup = _make_update(
+            444999,
+            text="Mild Steel Sheet 100 kg Rs 65/kg GST extra 18% Transport 1200",
+            message_id=905,
+        )
+        await bot.on_text(upd_sup, _make_context())
+        assert "QUOTATION COMPLETED AND SAVED" in msg_sup.replies[-1]
 
     asyncio.run(run())
