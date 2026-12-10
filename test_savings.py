@@ -16,6 +16,7 @@ from savings.engine import (
     DEFAULT_BASELINE_LOOKBACK_DAYS,
     DEFAULT_REPORTING_PERIOD_DAYS,
     LABEL_FIRST_RECORDED_BASELINE,
+    LABEL_FIRST_RECORDED_UNPAIRED,
     LABEL_PAIRED_ACTUAL,
     REASON_DUPLICATE_APPROVED_QUOTATION,
     REASON_GST_BASIS_MISMATCH,
@@ -146,14 +147,18 @@ def test_02_one_approved_decision_without_baseline(tmp_path, monkeypatch):
     db = _init_temp_db(tmp_path, monkeypatch)
     sup_id = _insert_supplier(db)
     qid = _insert_quotation(db, supplier_id=sup_id)
-    _insert_decision(db, quotation_id=qid, decided_at="2026-12-05 10:00:00")
+    d1 = _insert_decision(db, quotation_id=qid, decided_at="2026-12-05 10:00:00")
 
     res = calculate_procurement_savings(as_of=AS_OF_FIXED)
     assert res["status"] == "NOT_ENOUGH_HISTORY"
     assert res["user_summary"] == "Not enough history"
     assert res["eligible_pairs_count"] == 0
-    assert res["excluded_records_count"] == 1
-    assert res["exclusions_by_reason"] == {REASON_NO_ELIGIBLE_PRIOR_BASELINE: 1}
+    assert res["excluded_records_count"] == 0
+    assert res["exclusions_by_reason"] == {}
+    assert res["informational_decisions_count"] == 1
+    assert res["informational_decisions"][0]["decision_id"] == d1
+    assert res["informational_decisions"][0]["classification_label"] == LABEL_FIRST_RECORDED_UNPAIRED
+    assert res["informational_decisions"][0]["classification_label"] == "first purchase, nothing to compare yet"
 
 
 def test_03_matching_baseline_rs_654_example(tmp_path, monkeypatch):
@@ -352,7 +357,13 @@ def test_12_different_specification_tokens_not_paired(tmp_path, monkeypatch):
 
     res = calculate_procurement_savings(as_of=AS_OF_FIXED)
     assert res["eligible_pairs_count"] == 0
-    assert res["exclusions_by_reason"][REASON_UNMATCHED_MATERIAL_OR_SPECS] == 1
+    assert res["excluded_records_count"] == 0
+    assert res["exclusions_by_reason"] == {}
+    assert res["informational_decisions_count"] == 2
+    assert all(
+        item["classification_label"] == "first purchase, nothing to compare yet"
+        for item in res["informational_decisions"]
+    )
 
 
 def test_13_identical_non_empty_specification_tokens_paired(tmp_path, monkeypatch):
@@ -794,7 +805,7 @@ def test_30_first_purchase_used_as_baseline_not_excluded(tmp_path, monkeypatch):
 
     by_id = {item["decision_id"]: item for item in res["eligible_decisions"]}
     assert by_id[d1]["classification_label"] == LABEL_FIRST_RECORDED_BASELINE
-    assert by_id[d1]["classification_label"] == "first recorded purchase, used as baseline"
+    assert by_id[d1]["classification_label"] == "first recorded purchase of this material, used as baseline"
     assert by_id[d1]["eligible_as_baseline"] is True
     assert by_id[d1]["eligible_as_actual"] is True
     assert by_id[d1]["has_prior_baseline"] is False
@@ -803,3 +814,173 @@ def test_30_first_purchase_used_as_baseline_not_excluded(tmp_path, monkeypatch):
     assert by_id[d2]["classification_label"] == LABEL_PAIRED_ACTUAL
     assert by_id[d2]["has_prior_baseline"] is True
     assert by_id[d2]["used_as_baseline"] is False
+
+
+def test_31_multiple_materials_first_purchases_classified_per_material_not_unmatched(tmp_path, monkeypatch):
+    """Case A: Multiple materials with first + actual purchases are baseline-only per material, never unmatched."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    s1 = _insert_supplier(db, name="Sup A", company="Alpha Steels")
+    s2 = _insert_supplier(db, name="Sup B", company="Beta Alloys")
+
+    materials = [
+        ("Mild Steel Sheet 2mm", "80", "72"),
+        ("Copper Busbar 5mm", "520", "500"),
+        ("Aluminium Plate 3mm", "240", "225"),
+        ("Stainless Steel 304 10mm", "190", "180"),
+        ("Brass Bar 8mm", "410", "395"),
+    ]
+    first_ids = []
+    for idx, (mat, base_rate, actual_rate) in enumerate(materials, start=1):
+        q_first = _insert_quotation(
+            db,
+            supplier_id=s1,
+            supplier_label="Alpha Steels",
+            material=mat,
+            original_message=f"{mat} 100 kg",
+            price_per_kg=base_rate,
+            gst="Included",
+            gst_rate=None,
+            transport=0,
+        )
+        first_ids.append(
+            _insert_decision(db, quotation_id=q_first, decided_at=f"2026-11-{10 + idx:02d} 10:00:00")
+        )
+        q_next = _insert_quotation(
+            db,
+            supplier_id=s2,
+            supplier_label="Beta Alloys",
+            material=mat,
+            original_message=f"{mat} 100 kg",
+            price_per_kg=actual_rate,
+            gst="Included",
+            gst_rate=None,
+            transport=0,
+        )
+        _insert_decision(db, quotation_id=q_next, decided_at=f"2026-12-{idx:02d} 10:00:00")
+
+    res = calculate_procurement_savings(reporting_period_days=30, baseline_lookback_days=180, as_of=AS_OF_FIXED)
+    assert res["eligible_pairs_count"] == 5
+    assert res["baseline_only_decisions_count"] == 5
+    assert res["informational_decisions_count"] == 0
+    assert res["excluded_records_count"] == 0
+    assert res["exclusions_by_reason"] == {}
+    assert [item["decision_id"] for item in res["baseline_only_decisions"]] == first_ids
+    for item in res["baseline_only_decisions"]:
+        assert item["classification"] == "BASELINE_ONLY"
+        assert item["classification_label"] == "first recorded purchase of this material, used as baseline"
+
+
+def test_32_first_purchases_not_used_as_baseline_are_informational_while_empty_specs_excluded(tmp_path, monkeypatch):
+    """Case B & Case C: Standalone first purchases are informational; empty specs remain excluded."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    s1 = _insert_supplier(db, name="Sup A", company="Alpha Steels")
+
+    # 3 distinct materials with valid specs, each purchased once (Case B)
+    info_ids = []
+    for idx, mat in enumerate(["Copper Strip 2mm", "Brass Rod 6mm", "MS Angle 4mm"], start=1):
+        q = _insert_quotation(
+            db,
+            supplier_id=s1,
+            supplier_label="Alpha Steels",
+            material=mat,
+            original_message=f"{mat} 100 kg",
+            price_per_kg=100,
+            gst="Included",
+            gst_rate=None,
+            transport=0,
+        )
+        info_ids.append(_insert_decision(db, quotation_id=q, decided_at=f"2026-12-0{idx} 10:00:00"))
+
+    # 1 quotation with empty specification tokens (Case C)
+    q_empty = _insert_quotation(
+        db,
+        supplier_id=s1,
+        supplier_label="Alpha Steels",
+        material="Mild Steel Sheet",
+        original_message="Mild Steel Sheet 100 kg",
+        price_per_kg=70,
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+    )
+    d_empty = _insert_decision(db, quotation_id=q_empty, decided_at="2026-12-05 10:00:00")
+
+    res = calculate_procurement_savings(reporting_period_days=30, baseline_lookback_days=180, as_of=AS_OF_FIXED)
+    assert res["eligible_pairs_count"] == 0
+    assert res["baseline_only_decisions_count"] == 0
+    assert res["informational_decisions_count"] == 3
+    assert [item["decision_id"] for item in res["informational_decisions"]] == info_ids
+    for item in res["informational_decisions"]:
+        assert item["classification"] == "INFORMATIONAL"
+        assert item["classification_label"] == "first purchase, nothing to compare yet"
+
+    assert res["excluded_records_count"] == 1
+    assert res["exclusions_by_reason"] == {REASON_UNMATCHED_MATERIAL_OR_SPECS: 1}
+    assert res["excluded_details"][0]["decision_id"] == d_empty
+
+
+def test_33_gst_mismatch_and_lookback_unaffected_by_unrelated_materials(tmp_path, monkeypatch):
+    """Unrelated older materials never cause false lookback/material exclusions on a new material."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    s1 = _insert_supplier(db, name="Sup A", company="Alpha Steels")
+
+    # Old unrelated purchase outside lookback (> 180d ago)
+    q_old_other = _insert_quotation(
+        db,
+        supplier_id=s1,
+        material="Brass Plate 4mm",
+        original_message="Brass Plate 4mm 100 kg",
+        price_per_kg=300,
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+    )
+    _insert_decision(db, quotation_id=q_old_other, decided_at="2026-01-10 10:00:00")
+
+    # Valid new material paired properly within window
+    q_c1 = _insert_quotation(
+        db,
+        supplier_id=s1,
+        material="Copper Tube 12mm",
+        original_message="Copper Tube 12mm 100 kg",
+        price_per_kg=600,
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+    )
+    _insert_decision(db, quotation_id=q_c1, decided_at="2026-12-01 10:00:00")
+
+    q_c2 = _insert_quotation(
+        db,
+        supplier_id=s1,
+        material="Copper Tube 12mm",
+        original_message="Copper Tube 12mm 100 kg",
+        price_per_kg=580,
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+    )
+    _insert_decision(db, quotation_id=q_c2, decided_at="2026-12-08 10:00:00")
+
+    # Standalone brand-new material (Case B) must NOT get outside_lookback_window from Brass Plate!
+    q_solo = _insert_quotation(
+        db,
+        supplier_id=s1,
+        material="SS Rod 6mm",
+        original_message="SS Rod 6mm 100 kg",
+        price_per_kg=200,
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+    )
+    _insert_decision(db, quotation_id=q_solo, decided_at="2026-12-09 10:00:00")
+
+    res = calculate_procurement_savings(reporting_period_days=30, baseline_lookback_days=180, as_of=AS_OF_FIXED)
+    assert res["eligible_pairs_count"] == 1
+    assert res["baseline_only_decisions_count"] == 1
+    assert res["informational_decisions_count"] == 1
+    assert res["excluded_records_count"] == 0
+    assert res["exclusions_by_reason"] == {}

@@ -56,8 +56,8 @@ REASON_OUTSIDE_LOOKBACK_WINDOW = "outside_lookback_window"
 REASON_SAME_QUOTATION_OR_DECISION = "same_quotation_or_decision"
 REASON_NO_ELIGIBLE_PRIOR_BASELINE = "no_eligible_prior_baseline"
 
-LABEL_FIRST_RECORDED_BASELINE = "first recorded purchase, used as baseline"
-LABEL_FIRST_RECORDED_UNPAIRED = "first recorded purchase, no prior baseline yet"
+LABEL_FIRST_RECORDED_BASELINE = "first recorded purchase of this material, used as baseline"
+LABEL_FIRST_RECORDED_UNPAIRED = "first purchase, nothing to compare yet"
 LABEL_PAIRED_ACTUAL = "paired with prior qualifying baseline"
 
 EXCLUSION_PRIORITY_ORDER = (
@@ -325,9 +325,6 @@ def _evaluate_baseline_candidate(actual_item, candidate_entry, lookback_start_ut
     ):
         return False, REASON_SAME_QUOTATION_OR_DECISION
 
-    if c_ts < lookback_start_utc:
-        return False, REASON_OUTSIDE_LOOKBACK_WINDOW
-
     if not candidate_entry["is_record_eligible"]:
         return False, candidate_entry["record_exclusion_reason"]
 
@@ -339,6 +336,9 @@ def _evaluate_baseline_candidate(actual_item, candidate_entry, lookback_start_ut
     ):
         return False, REASON_UNMATCHED_MATERIAL_OR_SPECS
 
+    if c_ts < lookback_start_utc:
+        return False, REASON_OUTSIDE_LOOKBACK_WINDOW
+
     if c_payload["unit"] != actual_item["unit"]:
         return False, REASON_INVALID_QUANTITY_OR_UNIT
 
@@ -349,7 +349,7 @@ def _evaluate_baseline_candidate(actual_item, candidate_entry, lookback_start_ut
 
 
 def _pick_unpaired_primary_reason(skipped_reasons):
-    """Select one deterministic primary reason explaining why no baseline matched."""
+    """Select one deterministic primary reason when a material had a prior matching candidate that failed."""
 
     if not skipped_reasons:
         return REASON_NO_ELIGIBLE_PRIOR_BASELINE
@@ -357,7 +357,6 @@ def _pick_unpaired_primary_reason(skipped_reasons):
     prior_priority = (
         REASON_SAME_QUOTATION_OR_DECISION,
         REASON_GST_BASIS_MISMATCH,
-        REASON_UNMATCHED_MATERIAL_OR_SPECS,
         REASON_OUTSIDE_LOOKBACK_WINDOW,
     )
     reason_set = set(skipped_reasons)
@@ -659,24 +658,38 @@ def evaluate_savings_from_records(
         })
 
     # Classify eligible unpaired decisions:
-    # - A first recorded qualifying purchase that WAS used as a baseline for a later decision
-    #   is recorded in baseline_only_decisions ("first recorded purchase, used as baseline"),
-    #   and MUST NOT be counted as an excluded/invalid record.
+    # - Case A: A first qualifying purchase of its material/specification that WAS used as a baseline
+    #   for a later decision is recorded in baseline_only_decisions
+    #   ("first recorded purchase of this material, used as baseline"), and is NOT excluded.
+    # - Case B: A first qualifying purchase of its material/specification with no prior matching purchase
+    #   and not yet used as a baseline is recorded in informational_decisions
+    #   ("first purchase, nothing to compare yet"), and is NOT excluded.
+    # - Real matching-group failures (e.g. gst_basis_mismatch, outside_lookback_window) remain excluded.
     baseline_only_decisions = []
+    informational_decisions = []
+    excluded_unpaired_ids = set()
     for actual_entry, unpaired_reason in pending_unpaired:
         d_id = actual_entry["decision_id"]
-        if (
-            unpaired_reason == REASON_NO_ELIGIBLE_PRIOR_BASELINE
-            and d_id in used_as_baseline_ids
-        ):
+        if unpaired_reason == REASON_NO_ELIGIBLE_PRIOR_BASELINE and d_id in used_as_baseline_ids:
             formatted = _format_audit_side(actual_entry["payload"], actual_entry["decided_at_utc"])
+            formatted["classification"] = "BASELINE_ONLY"
             formatted["eligible_as_baseline"] = True
             formatted["eligible_as_actual"] = True
             formatted["has_prior_baseline"] = False
             formatted["used_as_baseline"] = True
             formatted["classification_label"] = LABEL_FIRST_RECORDED_BASELINE
             baseline_only_decisions.append(formatted)
+        elif unpaired_reason == REASON_NO_ELIGIBLE_PRIOR_BASELINE:
+            formatted = _format_audit_side(actual_entry["payload"], actual_entry["decided_at_utc"])
+            formatted["classification"] = "INFORMATIONAL"
+            formatted["eligible_as_baseline"] = True
+            formatted["eligible_as_actual"] = True
+            formatted["has_prior_baseline"] = False
+            formatted["used_as_baseline"] = False
+            formatted["classification_label"] = LABEL_FIRST_RECORDED_UNPAIRED
+            informational_decisions.append(formatted)
         else:
+            excluded_unpaired_ids.add(d_id)
             _record_exclusion(
                 d_id,
                 actual_entry["quotation_id"],
@@ -697,10 +710,16 @@ def evaluate_savings_from_records(
         formatted["has_prior_baseline"] = has_prior
         formatted["used_as_baseline"] = used_as_base
         if has_prior:
+            formatted["classification"] = "PAIRED_ACTUAL"
             formatted["classification_label"] = LABEL_PAIRED_ACTUAL
         elif used_as_base:
+            formatted["classification"] = "BASELINE_ONLY"
             formatted["classification_label"] = LABEL_FIRST_RECORDED_BASELINE
+        elif d_id in excluded_unpaired_ids:
+            formatted["classification"] = "EXCLUDED"
+            formatted["classification_label"] = "excluded (prior matching candidate ineligible)"
         else:
+            formatted["classification"] = "INFORMATIONAL"
             formatted["classification_label"] = LABEL_FIRST_RECORDED_UNPAIRED
         eligible_decisions_annotated.append(formatted)
 
@@ -741,6 +760,8 @@ def evaluate_savings_from_records(
         "eligible_pairs_count": len(pairs),
         "baseline_only_decisions_count": len(baseline_only_decisions),
         "baseline_only_decisions": baseline_only_decisions,
+        "informational_decisions_count": len(informational_decisions),
+        "informational_decisions": informational_decisions,
         "excluded_records_count": len(excluded_details),
         "duplicate_approved_decisions_excluded": duplicate_approved_decisions_excluded,
         "exclusions_by_reason": exclusions_by_reason,

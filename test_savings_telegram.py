@@ -11,11 +11,13 @@ import database
 from savings import (
     GST_MATERIAL_ONLY_NOTE,
     LABEL_FIRST_RECORDED_BASELINE,
+    LABEL_FIRST_RECORDED_UNPAIRED,
     QUOTE_PROTECTION_LIMITATION,
     QUOTE_SPREAD_LABEL,
     REASON_INCOMPLETE_QUOTATION,
     REASON_SAMPLE_SUPPLIER,
     REASON_UNAPPROVED_DECISION,
+    REASON_UNMATCHED_MATERIAL_OR_SPECS,
     REJECTED_QUOTE_LABEL,
     TELEGRAM_MAX_MESSAGE_CHARS,
     format_savings_telegram_report,
@@ -439,7 +441,7 @@ def test_04_savings_caps_lists_at_5_with_and_n_more_and_stays_under_4096(tmp_pat
         reply = msg.replies[-1]
 
         assert len(reply) < TELEGRAM_MAX_MESSAGE_CHARS
-        assert reply.count("... and 3 more") == 3
+        assert reply.count("... and 3 more") == 4
         assert QUOTE_PROTECTION_LIMITATION in reply
         assert QUOTE_SPREAD_LABEL in reply
 
@@ -447,17 +449,17 @@ def test_04_savings_caps_lists_at_5_with_and_n_more_and_stays_under_4096(tmp_pat
         sec2 = reply.split("2. CUSTOMER QUOTE PROTECTION")[1].split("3. SUPPLIER QUOTE SPREAD")[0]
         sec3 = reply.split("3. SUPPLIER QUOTE SPREAD")[1]
 
-        pairs_block, tail_block = sec1.split("Baseline-only decisions:")
-        baseline_block, excl_block = tail_block.split("Procurement exclusion reasons:")
+        pairs_block, baseline_block = sec1.split("Baseline-only decisions:")
         assert len([ln for ln in pairs_block.splitlines() if ln.startswith("  - ")]) == 5
-        assert len([ln for ln in baseline_block.splitlines() if ln.startswith("  - ")]) == 1
+        assert len([ln for ln in baseline_block.splitlines() if ln.startswith("  - ")]) == 5
         assert LABEL_FIRST_RECORDED_BASELINE in baseline_block
-        assert len([ln for ln in excl_block.splitlines() if ln.startswith("  - ")]) == 1
+        assert "Procurement exclusion reasons:" not in sec1
         assert len([ln for ln in sec2.splitlines() if ln.startswith("  - ")]) == 5
         assert len([ln for ln in sec3.splitlines() if ln.startswith("  - ")]) == 5
 
-        # Pairs sort chronologically ascending, so newest 3 (idx 03, 02, 01) are omitted from first 5
+        # Both pairs and baseline-only items sort chronologically ascending, so newest 3 (idx 03, 02, 01) are omitted from first 5
         assert "Material Type 01" not in pairs_block
+        assert "Material Type 01" not in baseline_block
         # Blocked customer quotes inserted sequentially (idx 06, 07, 08 omitted after first 5)
         assert "Blocked Part 08" not in sec2
 
@@ -707,19 +709,183 @@ def test_08_large_20_plus_items_report_caps_at_5_preserves_sections_and_stays_un
         assert "3. SUPPLIER QUOTE SPREAD" in reply
         assert QUOTE_SPREAD_LABEL in reply
 
-        assert reply.count("... and 15 more") == 3
+        assert reply.count("... and 15 more") == 4
 
         sec1 = reply.split("2. CUSTOMER QUOTE PROTECTION")[0]
         sec2 = reply.split("2. CUSTOMER QUOTE PROTECTION")[1].split("3. SUPPLIER QUOTE SPREAD")[0]
         sec3 = reply.split("3. SUPPLIER QUOTE SPREAD")[1]
 
-        pairs_block, tail_block = sec1.split("Baseline-only decisions:")
-        baseline_block, excl_block = tail_block.split("Procurement exclusion reasons:")
+        pairs_block, baseline_block = sec1.split("Baseline-only decisions:")
         assert len([ln for ln in pairs_block.splitlines() if ln.startswith("  - ")]) == 5
-        assert len([ln for ln in baseline_block.splitlines() if ln.startswith("  - ")]) == 1
+        assert len([ln for ln in baseline_block.splitlines() if ln.startswith("  - ")]) == 5
         assert LABEL_FIRST_RECORDED_BASELINE in baseline_block
-        assert len([ln for ln in excl_block.splitlines() if ln.startswith("  - ")]) == 1
+        assert "Excluded: 0" in sec1
+        assert "Procurement exclusion reasons:" not in sec1
         assert len([ln for ln in sec2.splitlines() if ln.startswith("  - ")]) == 5
         assert len([ln for ln in sec3.splitlines() if ln.startswith("  - ")]) == 5
+
+    asyncio.run(run())
+
+
+def test_09_worst_case_all_sections_overloaded_stays_strictly_under_4096_without_losing_disclaimers():
+    """Worst-case report with 25 items in EVERY section and long strings still fits < 4096 chars cleanly."""
+
+    many_pairs = [
+        {
+            "actual": {
+                "material": f"Heavy Structural Steel Grade S355 Beam {idx:02d} 12mm",
+                "supplier_label": f"Mega Industrial Metals Supplier Pvt Ltd {idx:02d}",
+            },
+            "derivation": {
+                "baseline_landed_rate_per_kg_display": Decimal("88.70"),
+                "actual_landed_rate_per_kg_display": Decimal("82.16"),
+                "actual_quantity_kg_display": Decimal("100.00"),
+                "saving_at_approval_display": Decimal("654.00"),
+                "direction": "SAVING",
+            },
+        }
+        for idx in range(1, 26)
+    ]
+    many_baselines = [
+        {
+            "decision_id": idx,
+            "material": f"Heavy Structural Steel Grade S355 Beam {idx:02d} 12mm",
+            "classification_label": LABEL_FIRST_RECORDED_BASELINE,
+            "landed_rate_per_kg_display": Decimal("88.70"),
+        }
+        for idx in range(1, 26)
+    ]
+    many_info = [
+        {
+            "decision_id": 100 + idx,
+            "material": f"Special Stainless Seamless Pipe 316L {idx:02d} 8mm",
+            "classification_label": LABEL_FIRST_RECORDED_UNPAIRED,
+        }
+        for idx in range(1, 26)
+    ]
+    many_excl = {f"exclusion_reason_code_{idx:02d}": idx for idx in range(1, 9)}
+    many_min_margin = [
+        {"quote_id": idx, "material": f"Customer Fabrication Assembly Item {idx:02d}", "flagged_shortfall_display": Decimal("764.71")}
+        for idx in range(1, 26)
+    ]
+    many_below_cost = [
+        {
+            "quote_id": 100 + idx,
+            "material": f"Customer Loss Quotation Assembly Item {idx:02d}",
+            "flagged_loss_display": Decimal("1000.00"),
+            "flagged_shortfall_display": Decimal("1666.67"),
+        }
+        for idx in range(1, 26)
+    ]
+    many_overrides = [
+        {
+            "quote_id": 200 + idx,
+            "material": f"Overridden Custom Part Assembly Item {idx:02d}",
+            "shortfall_display": Decimal("1414.71"),
+            "loss_amount_display": Decimal("0.00"),
+        }
+        for idx in range(1, 26)
+    ]
+    many_clean = [
+        {"quote_id": 300 + idx, "material": f"Clean Approved Fabrication Assembly {idx:02d}", "proposed_price_display": Decimal("12500.00")}
+        for idx in range(1, 26)
+    ]
+    many_rejected = [
+        {"quote_id": 400 + idx, "material": f"Rejected Fabrication Order Assembly {idx:02d}"}
+        for idx in range(1, 26)
+    ]
+    many_groups = [
+        {
+            "normalized_material": f"heavy structural steel grade s355 beam {idx:02d}",
+            "spec_tokens": ["s355", "12mm", "is2062"],
+            "gst_basis_label": "Extra 18.00%",
+            "min_landed_rate_per_kg_display": Decimal("75.16"),
+            "max_landed_rate_per_kg_display": Decimal("88.70"),
+            "spread_per_kg_display": Decimal("13.54"),
+            "distinct_supplier_count": 3,
+        }
+        for idx in range(1, 26)
+    ]
+
+    proc = {
+        "status": "OK",
+        "as_of_utc": "2026-12-10 06:00:00",
+        "net_saving_display": Decimal("16350.00"),
+        "gross_savings_display": Decimal("16350.00"),
+        "price_increases_display": Decimal("0.00"),
+        "eligible_pairs_count": 25,
+        "baseline_only_decisions_count": 25,
+        "informational_decisions_count": 25,
+        "excluded_records_count": 36,
+        "pairs": many_pairs,
+        "baseline_only_decisions": many_baselines,
+        "informational_decisions": many_info,
+        "exclusions_by_reason": many_excl,
+    }
+    prot = {
+        "limitation": QUOTE_PROTECTION_LIMITATION,
+        "categories": {
+            "blocked_below_min_margin_not_overridden": {"count": 25, "flagged_shortfall_display": Decimal("19117.75"), "items": many_min_margin},
+            "blocked_below_cost_not_overridden": {"count": 25, "flagged_loss_display": Decimal("25000.00"), "flagged_shortfall_display": Decimal("41666.75"), "items": many_below_cost},
+            "overridden_quotes": {"count": 25, "below_min_margin_count": 25, "below_cost_count": 0, "shortfall_total_display": Decimal("35367.75"), "loss_total_display": Decimal("0.00"), "items": many_overrides},
+            "clean_approved_quotes": {"count": 25, "items": many_clean},
+            "rejected_quotes": {"count": 25, "label": REJECTED_QUOTE_LABEL, "with_blocked_guardrail_count": 20, "without_blocked_guardrail_count": 5, "items": many_rejected},
+        },
+    }
+    spr = {
+        "status": "OK",
+        "label": QUOTE_SPREAD_LABEL,
+        "qualifying_groups_count": 25,
+        "excluded_quotations_count": 36,
+        "groups": many_groups,
+        "exclusions_by_reason": many_excl,
+    }
+
+    report = format_savings_telegram_report(proc, prot, spr)
+    assert len(report) < TELEGRAM_MAX_MESSAGE_CHARS
+    assert "... (truncated)" not in report
+    assert "As of (UTC): 2026-12-10 06:00:00" in report
+    assert "1. PROCUREMENT SAVINGS (OWNER APPROVAL ONLY)" in report
+    assert GST_MATERIAL_ONLY_NOTE in report
+    assert "2. CUSTOMER QUOTE PROTECTION" in report
+    assert REJECTED_QUOTE_LABEL in report
+    assert QUOTE_PROTECTION_LIMITATION in report
+    assert "3. SUPPLIER QUOTE SPREAD" in report
+    assert QUOTE_SPREAD_LABEL in report
+    assert "... and " in report
+    assert "Decimal(" not in report
+
+
+def test_10_telegram_report_distinguishes_case_a_case_b_and_case_c_across_materials(tmp_path, monkeypatch):
+    """Telegram report renders Case A (baseline), Case B (informational), and Case C (empty spec excluded)."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    sup_a = _insert_supplier(db, name="Alpha", company="Alpha Steels", telegram_chat_id=69001, phone="9000055551")
+    sup_b = _insert_supplier(db, name="Beta", company="Beta Alloys", telegram_chat_id=69002, phone="9000055552")
+
+    # Material 1 (Mild Steel 2mm): Case A baseline + paired actual
+    q1a = _insert_quotation(db, supplier_id=sup_a, supplier_label="Alpha Steels", material="Mild Steel 2mm", original_message="Mild Steel 2mm 100 kg", price_per_kg=80, gst="Included", gst_rate=None, transport=0, created=_utc_days_ago(20))
+    _insert_purchase_decision(db, quotation_id=q1a, decided_at=_utc_days_ago(20))
+    q1b = _insert_quotation(db, supplier_id=sup_b, supplier_label="Beta Alloys", material="Mild Steel 2mm", original_message="Mild Steel 2mm 100 kg", price_per_kg=75, gst="Included", gst_rate=None, transport=0, created=_utc_days_ago(5))
+    _insert_purchase_decision(db, quotation_id=q1b, decided_at=_utc_days_ago(5))
+
+    # Material 2 (Copper Bar 4mm): single valid purchase -> Case B informational (NOT excluded!)
+    q2 = _insert_quotation(db, supplier_id=sup_a, supplier_label="Alpha Steels", material="Copper Bar 4mm", original_message="Copper Bar 4mm 100 kg", price_per_kg=500, gst="Included", gst_rate=None, transport=0, created=_utc_days_ago(4))
+    _insert_purchase_decision(db, quotation_id=q2, decided_at=_utc_days_ago(4))
+
+    # Material 3 (no spec tokens): Case C -> excluded under unmatched_material_or_specs
+    q3 = _insert_quotation(db, supplier_id=sup_a, supplier_label="Alpha Steels", material="Brass Bar", original_message="Brass Bar 100 kg", price_per_kg=400, gst="Included", gst_rate=None, transport=0, created=_utc_days_ago(3))
+    _insert_purchase_decision(db, quotation_id=q3, decided_at=_utc_days_ago(3))
+
+    async def run():
+        upd, msg = _make_update(OWNER_CHAT_ID)
+        await bot.savings_command(upd, _make_context(["30"]))
+        reply = msg.replies[-1]
+
+        assert len(reply) < TELEGRAM_MAX_MESSAGE_CHARS
+        assert "Eligible pairs: 1 | Baseline-only: 1 | Informational: 1 | Excluded: 1" in reply
+        assert LABEL_FIRST_RECORDED_BASELINE in reply
+        assert LABEL_FIRST_RECORDED_UNPAIRED in reply
+        assert f"  - {REASON_UNMATCHED_MATERIAL_OR_SPECS}: 1" in reply or "unmatched_material_or_specs: 1" in reply
 
     asyncio.run(run())

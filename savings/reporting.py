@@ -22,6 +22,7 @@ from savings.engine import (
     DEFAULT_BASELINE_LOOKBACK_DAYS,
     DEFAULT_REPORTING_PERIOD_DAYS,
     LABEL_FIRST_RECORDED_BASELINE,
+    LABEL_FIRST_RECORDED_UNPAIRED,
     REASON_UNMATCHED_MATERIAL_OR_SPECS,
     ZERO,
     _parse_utc_timestamp,
@@ -532,7 +533,8 @@ def _inline_text(value, *, max_len=60, default="Unknown"):
 def _append_capped_lines(target_lines, item_lines, *, max_items=TELEGRAM_MAX_LIST_ITEMS):
     if not item_lines:
         return
-    shown = item_lines[:max_items]
+    cap = max(0, int(max_items))
+    shown = item_lines[:cap]
     target_lines.extend(shown)
     remaining = len(item_lines) - len(shown)
     if remaining > 0:
@@ -586,198 +588,230 @@ def format_savings_telegram_report(
     spr = serialize_decimal_safe(spread_summary or {})
 
     as_of_utc = proc.get("as_of_utc") or prot.get("as_of_utc") or spr.get("as_of_utc")
-    header_lines = [
-        "FACTORYMATE SAVINGS & PROTECTION REPORT",
-        f"Window: Last {period_days} days (Baseline look-back: {lookback_days} days)",
-    ]
-    if as_of_utc:
-        header_lines.append(f"As of (UTC): {as_of_utc}")
 
-    lines = header_lines + [
-        "",
-        "1. PROCUREMENT SAVINGS (OWNER APPROVAL ONLY)",
-        "Note: Based on owner approval only, not confirmed purchase, invoice, or delivery.",
-        f"Note: {GST_MATERIAL_ONLY_NOTE}",
-    ]
+    def _render_with_cap(cap):
+        header_lines = [
+            "FACTORYMATE SAVINGS & PROTECTION REPORT",
+            f"Window: Last {period_days} days (Baseline look-back: {lookback_days} days)",
+        ]
+        if as_of_utc:
+            header_lines.append(f"As of (UTC): {as_of_utc}")
 
-    if proc.get("status") != "OK":
-        lines.append("Status: Not enough history")
-        lines.append(
-            f"Approved decisions examined: {proc.get('actual_approved_decisions_examined', 0)} | "
-            f"Eligible pairs: 0 | Excluded: {proc.get('excluded_records_count', 0)}"
-        )
-    else:
-        lines.append(f"Saving at approval (net): Rs {proc.get('net_saving_display', '0.00')}")
-        lines.append(f"Gross savings at approval: Rs {proc.get('gross_savings_display', '0.00')}")
-        lines.append(f"Price increases at approval: Rs {proc.get('price_increases_display', '0.00')}")
-        lines.append(
-            f"Eligible pairs: {proc.get('eligible_pairs_count', 0)} | "
-            f"Baseline-only: {proc.get('baseline_only_decisions_count', 0)} | "
-            f"Excluded: {proc.get('excluded_records_count', 0)}"
-        )
-        pair_lines = []
-        for pair in proc.get("pairs", []):
-            actual = pair.get("actual") or {}
-            deriv = pair.get("derivation") or {}
-            mat = _inline_text(actual.get("material"), max_len=36)
-            sup = _inline_text(actual.get("supplier_label"), max_len=28, default="Supplier")
-            base_rate = deriv.get("baseline_landed_rate_per_kg_display", "0.00")
-            actual_rate = deriv.get("actual_landed_rate_per_kg_display", "0.00")
-            qty = deriv.get("actual_quantity_kg_display", "0.00")
-            saving_amt = deriv.get("saving_at_approval_display", "0.00")
-            pair_lines.append(
-                f"  - {mat} ({sup}): ({base_rate} - {actual_rate}) x {qty} = "
-                f"Rs {saving_amt} [{deriv.get('direction', 'UNCHANGED')}]"
+        lines = header_lines + [
+            "",
+            "1. PROCUREMENT SAVINGS (OWNER APPROVAL ONLY)",
+            "Note: Based on owner approval only, not confirmed purchase, invoice, or delivery.",
+            f"Note: {GST_MATERIAL_ONLY_NOTE}",
+        ]
+
+        if proc.get("status") != "OK":
+            lines.append("Status: Not enough history")
+            lines.append(
+                f"Approved decisions examined: {proc.get('actual_approved_decisions_examined', 0)} | "
+                f"Eligible pairs: 0 | "
+                f"Informational: {proc.get('informational_decisions_count', 0)} | "
+                f"Excluded: {proc.get('excluded_records_count', 0)}"
             )
-        _append_capped_lines(lines, pair_lines, max_items=max_items)
+        else:
+            lines.append(f"Saving at approval (net): Rs {proc.get('net_saving_display', '0.00')}")
+            lines.append(f"Gross savings at approval: Rs {proc.get('gross_savings_display', '0.00')}")
+            lines.append(f"Price increases at approval: Rs {proc.get('price_increases_display', '0.00')}")
+            lines.append(
+                f"Eligible pairs: {proc.get('eligible_pairs_count', 0)} | "
+                f"Baseline-only: {proc.get('baseline_only_decisions_count', 0)} | "
+                f"Informational: {proc.get('informational_decisions_count', 0)} | "
+                f"Excluded: {proc.get('excluded_records_count', 0)}"
+            )
+            pair_lines = []
+            for pair in proc.get("pairs", []):
+                actual = pair.get("actual") or {}
+                deriv = pair.get("derivation") or {}
+                mat = _inline_text(actual.get("material"), max_len=32)
+                sup = _inline_text(actual.get("supplier_label"), max_len=24, default="Supplier")
+                base_rate = deriv.get("baseline_landed_rate_per_kg_display", "0.00")
+                actual_rate = deriv.get("actual_landed_rate_per_kg_display", "0.00")
+                qty = deriv.get("actual_quantity_kg_display", "0.00")
+                saving_amt = deriv.get("saving_at_approval_display", "0.00")
+                pair_lines.append(
+                    f"  - {mat} ({sup}): ({base_rate} - {actual_rate}) x {qty} = "
+                    f"Rs {saving_amt} [{deriv.get('direction', 'UNCHANGED')}]"
+                )
+            _append_capped_lines(lines, pair_lines, max_items=cap)
 
-    baseline_only_items = proc.get("baseline_only_decisions") or []
-    if baseline_only_items:
-        lines.append("Baseline-only decisions:")
+        baseline_only_items = proc.get("baseline_only_decisions") or []
+        if baseline_only_items:
+            lines.append("Baseline-only decisions:")
+            _append_capped_lines(
+                lines,
+                [
+                    f"  - Decision #{item.get('decision_id')} "
+                    f"({_inline_text(item.get('material'), max_len=28)}): "
+                    f"{item.get('classification_label') or LABEL_FIRST_RECORDED_BASELINE} "
+                    f"(Rs {item.get('landed_rate_per_kg_display', '0.00')}/kg)"
+                    for item in baseline_only_items
+                ],
+                max_items=cap,
+            )
+
+        informational_items = proc.get("informational_decisions") or []
+        if informational_items:
+            lines.append("Informational first purchases:")
+            _append_capped_lines(
+                lines,
+                [
+                    f"  - Decision #{item.get('decision_id')} "
+                    f"({_inline_text(item.get('material'), max_len=28)}): "
+                    f"{item.get('classification_label') or LABEL_FIRST_RECORDED_UNPAIRED}"
+                    for item in informational_items
+                ],
+                max_items=cap,
+            )
+
+        proc_excl_lines = _format_exclusion_reason_lines(proc.get("exclusions_by_reason"))
+        if proc_excl_lines:
+            lines.append("Procurement exclusion reasons:")
+            _append_capped_lines(lines, proc_excl_lines, max_items=cap)
+
+        lines.extend([
+            "",
+            "2. CUSTOMER QUOTE PROTECTION",
+        ])
+
+        cats = prot.get("categories") or {}
+        min_cat = cats.get("blocked_below_min_margin_not_overridden") or {}
+        cost_cat = cats.get("blocked_below_cost_not_overridden") or {}
+        ovr_cat = cats.get("overridden_quotes") or {}
+        clean_cat = cats.get("clean_approved_quotes") or {}
+        rej_cat = cats.get("rejected_quotes") or {}
+
+        lines.append(
+            f"- Blocked below minimum margin (not overridden): {min_cat.get('count', 0)} | "
+            f"Flagged shortfall: Rs {min_cat.get('flagged_shortfall_display', '0.00')}"
+        )
         _append_capped_lines(
             lines,
             [
-                f"  - Decision #{item.get('decision_id')} "
-                f"({_inline_text(item.get('material'), max_len=32)}): "
-                f"{item.get('classification_label') or LABEL_FIRST_RECORDED_BASELINE} "
-                f"(Rs {item.get('landed_rate_per_kg_display', '0.00')}/kg)"
-                for item in baseline_only_items
+                f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=32)}): "
+                f"flagged shortfall Rs {item.get('flagged_shortfall_display', '0.00')}"
+                for item in (min_cat.get("items") or [])
             ],
-            max_items=max_items,
+            max_items=cap,
         )
 
-    proc_excl_lines = _format_exclusion_reason_lines(proc.get("exclusions_by_reason"))
-    if proc_excl_lines:
-        lines.append("Procurement exclusion reasons:")
-        _append_capped_lines(lines, proc_excl_lines, max_items=max_items)
-
-    lines.extend([
-        "",
-        "2. CUSTOMER QUOTE PROTECTION",
-    ])
-
-    cats = prot.get("categories") or {}
-    min_cat = cats.get("blocked_below_min_margin_not_overridden") or {}
-    cost_cat = cats.get("blocked_below_cost_not_overridden") or {}
-    ovr_cat = cats.get("overridden_quotes") or {}
-    clean_cat = cats.get("clean_approved_quotes") or {}
-    rej_cat = cats.get("rejected_quotes") or {}
-
-    lines.append(
-        f"- Blocked below minimum margin (not overridden): {min_cat.get('count', 0)} | "
-        f"Flagged shortfall: Rs {min_cat.get('flagged_shortfall_display', '0.00')}"
-    )
-    _append_capped_lines(
-        lines,
-        [
-            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
-            f"flagged shortfall Rs {item.get('flagged_shortfall_display', '0.00')}"
-            for item in (min_cat.get("items") or [])
-        ],
-        max_items=max_items,
-    )
-
-    lines.append(
-        f"- Blocked below cost (not overridden): {cost_cat.get('count', 0)} | "
-        f"Flagged loss: Rs {cost_cat.get('flagged_loss_display', '0.00')} | "
-        f"Flagged shortfall: Rs {cost_cat.get('flagged_shortfall_display', '0.00')}"
-    )
-    _append_capped_lines(
-        lines,
-        [
-            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
-            f"flagged loss Rs {item.get('flagged_loss_display', '0.00')}, "
-            f"flagged shortfall Rs {item.get('flagged_shortfall_display', '0.00')}"
-            for item in (cost_cat.get("items") or [])
-        ],
-        max_items=max_items,
-    )
-
-    lines.append(
-        f"- Overridden quotes (not counted as flagged/protected): {ovr_cat.get('count', 0)} "
-        f"(below-min: {ovr_cat.get('below_min_margin_count', 0)}, "
-        f"below-cost: {ovr_cat.get('below_cost_count', 0)}) | "
-        f"Override shortfall: Rs {ovr_cat.get('shortfall_total_display', '0.00')}, "
-        f"loss: Rs {ovr_cat.get('loss_total_display', '0.00')}"
-    )
-    _append_capped_lines(
-        lines,
-        [
-            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
-            f"overridden (shortfall Rs {item.get('shortfall_display', '0.00')}, "
-            f"loss Rs {item.get('loss_amount_display', '0.00')})"
-            for item in (ovr_cat.get("items") or [])
-        ],
-        max_items=max_items,
-    )
-
-    lines.append(
-        f"- Clean approved quotes (internal approval only): {clean_cat.get('count', 0)}"
-    )
-    _append_capped_lines(
-        lines,
-        [
-            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
-            f"proposed Rs {item.get('proposed_price_display', '0.00')}"
-            for item in (clean_cat.get("items") or [])
-        ],
-        max_items=max_items,
-    )
-
-    rej_label = rej_cat.get("label") or REJECTED_QUOTE_LABEL
-    lines.append(
-        f"- {rej_label}: {rej_cat.get('count', 0)} "
-        f"(blocked-guardrail: {rej_cat.get('with_blocked_guardrail_count', 0)}, "
-        f"other: {rej_cat.get('without_blocked_guardrail_count', 0)})"
-    )
-    _append_capped_lines(
-        lines,
-        [
-            f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=40)}): "
-            f"{REJECTED_QUOTE_LABEL}"
-            for item in (rej_cat.get("items") or [])
-        ],
-        max_items=max_items,
-    )
-
-    lines.append(f"Limitation: {prot.get('limitation') or QUOTE_PROTECTION_LIMITATION}")
-
-    lines.extend([
-        "",
-        "3. SUPPLIER QUOTE SPREAD",
-    ])
-    if spr.get("status") != "OK":
-        lines.append("Status: Not enough history")
-        lines.append(f"Note: {spr.get('label') or QUOTE_SPREAD_LABEL}")
         lines.append(
-            f"Excluded quotations: {spr.get('excluded_quotations_count', 0)} | "
-            f"Single-supplier groups: {spr.get('single_supplier_groups_count', 0)}"
+            f"- Blocked below cost (not overridden): {cost_cat.get('count', 0)} | "
+            f"Flagged loss: Rs {cost_cat.get('flagged_loss_display', '0.00')} | "
+            f"Flagged shortfall: Rs {cost_cat.get('flagged_shortfall_display', '0.00')}"
         )
-    else:
-        lines.append(f"Note: {spr.get('label') or QUOTE_SPREAD_LABEL}")
+        _append_capped_lines(
+            lines,
+            [
+                f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=32)}): "
+                f"flagged loss Rs {item.get('flagged_loss_display', '0.00')}, "
+                f"flagged shortfall Rs {item.get('flagged_shortfall_display', '0.00')}"
+                for item in (cost_cat.get("items") or [])
+            ],
+            max_items=cap,
+        )
+
         lines.append(
-            f"Qualifying groups: {spr.get('qualifying_groups_count', 0)} | "
-            f"Excluded quotations: {spr.get('excluded_quotations_count', 0)}"
+            f"- Overridden quotes (not counted as flagged/protected): {ovr_cat.get('count', 0)} "
+            f"(below-min: {ovr_cat.get('below_min_margin_count', 0)}, "
+            f"below-cost: {ovr_cat.get('below_cost_count', 0)}) | "
+            f"Override shortfall: Rs {ovr_cat.get('shortfall_total_display', '0.00')}, "
+            f"loss: Rs {ovr_cat.get('loss_total_display', '0.00')}"
         )
-        group_lines = []
-        for group in spr.get("groups", []):
-            mat = _inline_text(group.get("normalized_material"), max_len=36)
-            specs = _inline_text(", ".join(group.get("spec_tokens") or []), max_len=28, default="-")
-            group_lines.append(
-                f"  - {mat} [{specs}] ({group.get('gst_basis_label')}): "
-                f"Rs {group.get('min_landed_rate_per_kg_display', '0.00')}/kg to "
-                f"Rs {group.get('max_landed_rate_per_kg_display', '0.00')}/kg "
-                f"(spread Rs {group.get('spread_per_kg_display', '0.00')}/kg, "
-                f"{group.get('distinct_supplier_count', 0)} suppliers)"
+        _append_capped_lines(
+            lines,
+            [
+                f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=32)}): "
+                f"overridden (shortfall Rs {item.get('shortfall_display', '0.00')}, "
+                f"loss Rs {item.get('loss_amount_display', '0.00')})"
+                for item in (ovr_cat.get("items") or [])
+            ],
+            max_items=cap,
+        )
+
+        lines.append(
+            f"- Clean approved quotes (internal approval only): {clean_cat.get('count', 0)}"
+        )
+        _append_capped_lines(
+            lines,
+            [
+                f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=32)}): "
+                f"proposed Rs {item.get('proposed_price_display', '0.00')}"
+                for item in (clean_cat.get("items") or [])
+            ],
+            max_items=cap,
+        )
+
+        rej_label = rej_cat.get("label") or REJECTED_QUOTE_LABEL
+        lines.append(
+            f"- {rej_label}: {rej_cat.get('count', 0)} "
+            f"(blocked-guardrail: {rej_cat.get('with_blocked_guardrail_count', 0)}, "
+            f"other: {rej_cat.get('without_blocked_guardrail_count', 0)})"
+        )
+        _append_capped_lines(
+            lines,
+            [
+                f"  - Quote #{item.get('quote_id')} ({_inline_text(item.get('material'), max_len=32)}): "
+                f"{REJECTED_QUOTE_LABEL}"
+                for item in (rej_cat.get("items") or [])
+            ],
+            max_items=cap,
+        )
+
+        lines.append(f"Limitation: {prot.get('limitation') or QUOTE_PROTECTION_LIMITATION}")
+
+        lines.extend([
+            "",
+            "3. SUPPLIER QUOTE SPREAD",
+        ])
+        if spr.get("status") != "OK":
+            lines.append("Status: Not enough history")
+            lines.append(f"Note: {spr.get('label') or QUOTE_SPREAD_LABEL}")
+            lines.append(
+                f"Excluded quotations: {spr.get('excluded_quotations_count', 0)} | "
+                f"Single-supplier groups: {spr.get('single_supplier_groups_count', 0)}"
             )
-        _append_capped_lines(lines, group_lines, max_items=max_items)
+        else:
+            lines.append(f"Note: {spr.get('label') or QUOTE_SPREAD_LABEL}")
+            lines.append(
+                f"Qualifying groups: {spr.get('qualifying_groups_count', 0)} | "
+                f"Excluded quotations: {spr.get('excluded_quotations_count', 0)}"
+            )
+            group_lines = []
+            for group in spr.get("groups", []):
+                mat = _inline_text(group.get("normalized_material"), max_len=32)
+                specs = _inline_text(", ".join(group.get("spec_tokens") or []), max_len=24, default="-")
+                group_lines.append(
+                    f"  - {mat} [{specs}] ({group.get('gst_basis_label')}): "
+                    f"Rs {group.get('min_landed_rate_per_kg_display', '0.00')}/kg to "
+                    f"Rs {group.get('max_landed_rate_per_kg_display', '0.00')}/kg "
+                    f"(spread Rs {group.get('spread_per_kg_display', '0.00')}/kg, "
+                    f"{group.get('distinct_supplier_count', 0)} suppliers)"
+                )
+            _append_capped_lines(lines, group_lines, max_items=cap)
 
-    spread_excl_lines = _format_exclusion_reason_lines(spr.get("exclusions_by_reason"))
-    if spread_excl_lines:
-        lines.append("Spread exclusion reasons:")
-        _append_capped_lines(lines, spread_excl_lines, max_items=max_items)
+        spread_excl_lines = _format_exclusion_reason_lines(spr.get("exclusions_by_reason"))
+        if spread_excl_lines:
+            lines.append("Spread exclusion reasons:")
+            _append_capped_lines(lines, spread_excl_lines, max_items=cap)
 
-    return _fit_telegram_message_limit("\n".join(lines).strip())
+        return "\n".join(lines).strip()
+
+    caps = [max_items]
+    for fallback_cap in (5, 3, 2, 1, 0):
+        if fallback_cap < max_items and fallback_cap not in caps:
+            caps.append(fallback_cap)
+
+    rendered = ""
+    for cap in caps:
+        rendered = _render_with_cap(cap)
+        if len(rendered) < TELEGRAM_MAX_MESSAGE_CHARS:
+            return rendered
+
+    return _fit_telegram_message_limit(rendered)
 
 
 def generate_telegram_savings_report(
