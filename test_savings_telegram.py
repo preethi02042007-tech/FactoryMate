@@ -9,8 +9,13 @@ from types import SimpleNamespace
 import bot
 import database
 from savings import (
+    GST_MATERIAL_ONLY_NOTE,
+    LABEL_FIRST_RECORDED_BASELINE,
     QUOTE_PROTECTION_LIMITATION,
     QUOTE_SPREAD_LABEL,
+    REASON_INCOMPLETE_QUOTATION,
+    REASON_SAMPLE_SUPPLIER,
+    REASON_UNAPPROVED_DECISION,
     REJECTED_QUOTE_LABEL,
     TELEGRAM_MAX_MESSAGE_CHARS,
     format_savings_telegram_report,
@@ -336,8 +341,11 @@ def test_03_savings_default_30d_and_custom_90d_window_plus_sections_and_privacy(
 
         assert len(rep30) < TELEGRAM_MAX_MESSAGE_CHARS
         assert "Last 30 days" in rep30
+        assert "As of (UTC): " in rep30
         assert "1. PROCUREMENT SAVINGS (OWNER APPROVAL ONLY)" in rep30
         assert "Based on owner approval only, not confirmed purchase, invoice, or delivery." in rep30
+        assert GST_MATERIAL_ONLY_NOTE in rep30
+        assert "(81.70 - 75.16) x 100.00 = Rs 654.00 [SAVING]" in rep30
         assert "Saving at approval (net): Rs 654.00" in rep30
         assert "Gross savings at approval: Rs 654.00" in rep30
         assert "Price increases at approval: Rs 0.00" in rep30
@@ -358,7 +366,8 @@ def test_03_savings_default_30d_and_custom_90d_window_plus_sections_and_privacy(
             assert secret not in rep30
         assert spy30.sent_messages == []
 
-        # Custom /savings 90: spread now includes both q_old (45d) and q_new (5d)!
+        # Custom /savings 90: spread now includes both q_old (45d) and q_new (5d),
+        # and baseline q_old inside 90d appears under Baseline-only decisions!
         spy90 = SpyBot()
         upd90, msg90 = _make_update(OWNER_CHAT_ID)
         await bot.savings_command(upd90, _make_context(["90"], spy_bot=spy90))
@@ -366,6 +375,10 @@ def test_03_savings_default_30d_and_custom_90d_window_plus_sections_and_privacy(
 
         assert len(rep90) < TELEGRAM_MAX_MESSAGE_CHARS
         assert "Last 90 days" in rep90
+        assert "As of (UTC): " in rep90
+        assert LABEL_FIRST_RECORDED_BASELINE in rep90
+        assert "(81.70 - 75.16) x 100.00 = Rs 654.00 [SAVING]" in rep90
+        assert GST_MATERIAL_ONLY_NOTE in rep90
         assert "Qualifying groups: 1" in rep90
         assert "Rs 75.16/kg to Rs 81.70/kg" in rep90
         assert "spread Rs 6.54/kg" in rep90
@@ -434,12 +447,17 @@ def test_04_savings_caps_lists_at_5_with_and_n_more_and_stays_under_4096(tmp_pat
         sec2 = reply.split("2. CUSTOMER QUOTE PROTECTION")[1].split("3. SUPPLIER QUOTE SPREAD")[0]
         sec3 = reply.split("3. SUPPLIER QUOTE SPREAD")[1]
 
-        assert len([ln for ln in sec1.splitlines() if ln.startswith("  - ")]) == 5
+        pairs_block, tail_block = sec1.split("Baseline-only decisions:")
+        baseline_block, excl_block = tail_block.split("Procurement exclusion reasons:")
+        assert len([ln for ln in pairs_block.splitlines() if ln.startswith("  - ")]) == 5
+        assert len([ln for ln in baseline_block.splitlines() if ln.startswith("  - ")]) == 1
+        assert LABEL_FIRST_RECORDED_BASELINE in baseline_block
+        assert len([ln for ln in excl_block.splitlines() if ln.startswith("  - ")]) == 1
         assert len([ln for ln in sec2.splitlines() if ln.startswith("  - ")]) == 5
         assert len([ln for ln in sec3.splitlines() if ln.startswith("  - ")]) == 5
 
         # Pairs sort chronologically ascending, so newest 3 (idx 03, 02, 01) are omitted from first 5
-        assert "Material Type 01" not in sec1
+        assert "Material Type 01" not in pairs_block
         # Blocked customer quotes inserted sequentially (idx 06, 07, 08 omitted after first 5)
         assert "Blocked Part 08" not in sec2
 
@@ -542,3 +560,166 @@ def test_06_formatter_extreme_payload_never_exceeds_4096():
     assert REJECTED_QUOTE_LABEL in report
     assert QUOTE_PROTECTION_LIMITATION in report
     assert QUOTE_SPREAD_LABEL in report
+
+
+def test_07_audit_fields_and_exclusion_reasons_in_telegram_report(tmp_path, monkeypatch):
+    """Report shows UTC as-of timestamp, baseline-only label, GST note, derivation, and exclusion reasons."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    sup_a = _insert_supplier(db, name="Alpha", company="Alpha Steels Pvt Ltd", telegram_chat_id=67001, phone="9000033331")
+    sup_b = _insert_supplier(db, name="Beta", company="Beta Alloys Corp", telegram_chat_id=67002, phone="9000033332")
+    sup_sample = _insert_supplier(db, name="Sample (Sample)", company="Sample Co (Sample)", telegram_chat_id=67003, phone="9000033333")
+
+    # Baseline purchase 20d ago: rate 88.70/kg
+    q1 = _insert_quotation(
+        db,
+        supplier_id=sup_a,
+        supplier_label="Alpha Steels Pvt Ltd",
+        price_per_kg="88.70",
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+        created=_utc_days_ago(20),
+    )
+    _insert_purchase_decision(db, quotation_id=q1, decided_at=_utc_days_ago(20))
+
+    # Actual purchase 5d ago: rate 82.16/kg -> (88.70 - 82.16) x 100.00 = Rs 654.00
+    q2 = _insert_quotation(
+        db,
+        supplier_id=sup_b,
+        supplier_label="Beta Alloys Corp",
+        price_per_kg="82.16",
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+        created=_utc_days_ago(5),
+    )
+    _insert_purchase_decision(db, quotation_id=q2, decided_at=_utc_days_ago(5))
+
+    # Excluded procurement: unapproved decision + incomplete quotation
+    _insert_purchase_decision(db, quotation_id=q2, decided_at=_utc_days_ago(4), status="REJECTED")
+    q_inc = _insert_quotation(
+        db,
+        supplier_id=sup_a,
+        supplier_label="Alpha Steels Pvt Ltd",
+        price_per_kg=70,
+        gst="Extra",
+        gst_rate=18,
+        transport=0,
+        transport_status="UNKNOWN",
+        status="INCOMPLETE",
+        created=_utc_days_ago(3),
+    )
+    _insert_purchase_decision(db, quotation_id=q_inc, decided_at=_utc_days_ago(3))
+
+    # Excluded spread-only sample supplier quote
+    _insert_quotation(
+        db,
+        supplier_id=sup_sample,
+        supplier_label="Sample Co (Sample)",
+        price_per_kg=60,
+        gst="Included",
+        gst_rate=None,
+        transport=0,
+        created=_utc_days_ago(2),
+    )
+
+    async def run():
+        upd, msg = _make_update(OWNER_CHAT_ID)
+        await bot.savings_command(upd, _make_context(["90"]))
+        reply = msg.replies[-1]
+
+        assert len(reply) < TELEGRAM_MAX_MESSAGE_CHARS
+        assert "As of (UTC): " in reply
+        assert GST_MATERIAL_ONLY_NOTE in reply
+        assert "(88.70 - 82.16) x 100.00 = Rs 654.00 [SAVING]" in reply
+        assert "Baseline-only decisions:" in reply
+        assert LABEL_FIRST_RECORDED_BASELINE in reply
+        assert "Procurement exclusion reasons:" in reply
+        assert f"  - {REASON_INCOMPLETE_QUOTATION}: 1" in reply
+        assert f"  - {REASON_UNAPPROVED_DECISION}: 1" in reply
+        assert "Spread exclusion reasons:" in reply
+        assert f"  - {REASON_SAMPLE_SUPPLIER}: 1" in reply
+        assert QUOTE_PROTECTION_LIMITATION in reply
+        assert QUOTE_SPREAD_LABEL in reply
+
+    asyncio.run(run())
+
+
+def test_08_large_20_plus_items_report_caps_at_5_preserves_sections_and_stays_under_4096(tmp_path, monkeypatch):
+    """With 20+ items across report lists, stay < 4096 chars, cap lists at 5, show '... and 15 more', keep all sections."""
+
+    db = _init_temp_db(tmp_path, monkeypatch)
+    sup_a = _insert_supplier(db, name="A", company="Alpha Steels", telegram_chat_id=68001, phone="9000044441")
+    sup_b = _insert_supplier(db, name="B", company="Beta Steels", telegram_chat_id=68002, phone="9000044442")
+
+    # 20 distinct materials -> 20 pairs + 20 baseline-only decisions + 20 spread groups + 20 blocked customer quotes
+    for idx in range(1, 21):
+        mat = f"Alloy {idx:02d} 2mm"
+        q1 = _insert_quotation(
+            db,
+            supplier_id=sup_a,
+            supplier_label="Alpha Steels",
+            material=mat,
+            original_message=f"{mat} 100 kg",
+            price_per_kg=80,
+            gst="Included",
+            gst_rate=None,
+            transport=0,
+            created=_utc_days_ago(25, hours=idx),
+        )
+        _insert_purchase_decision(db, quotation_id=q1, decided_at=_utc_days_ago(25, hours=idx))
+
+        q2 = _insert_quotation(
+            db,
+            supplier_id=sup_b,
+            supplier_label="Beta Steels",
+            material=mat,
+            original_message=f"{mat} 100 kg",
+            price_per_kg=70,
+            gst="Included",
+            gst_rate=None,
+            transport=0,
+            created=_utc_days_ago(1, hours=idx),
+        )
+        _insert_purchase_decision(db, quotation_id=q2, decided_at=_utc_days_ago(1, hours=idx))
+
+        _insert_customer_quote(
+            db,
+            material=f"Part {idx:02d}",
+            shortfall="500.00",
+            guardrail_status="BLOCKED_BELOW_MIN_MARGIN",
+            status="BLOCKED_BELOW_MIN_MARGIN",
+        )
+
+    async def run():
+        upd, msg = _make_update(OWNER_CHAT_ID)
+        await bot.savings_command(upd, _make_context([]))
+        reply = msg.replies[-1]
+
+        assert len(reply) < TELEGRAM_MAX_MESSAGE_CHARS
+        assert "As of (UTC): " in reply
+        assert "1. PROCUREMENT SAVINGS (OWNER APPROVAL ONLY)" in reply
+        assert GST_MATERIAL_ONLY_NOTE in reply
+        assert "2. CUSTOMER QUOTE PROTECTION" in reply
+        assert QUOTE_PROTECTION_LIMITATION in reply
+        assert REJECTED_QUOTE_LABEL in reply
+        assert "3. SUPPLIER QUOTE SPREAD" in reply
+        assert QUOTE_SPREAD_LABEL in reply
+
+        assert reply.count("... and 15 more") == 3
+
+        sec1 = reply.split("2. CUSTOMER QUOTE PROTECTION")[0]
+        sec2 = reply.split("2. CUSTOMER QUOTE PROTECTION")[1].split("3. SUPPLIER QUOTE SPREAD")[0]
+        sec3 = reply.split("3. SUPPLIER QUOTE SPREAD")[1]
+
+        pairs_block, tail_block = sec1.split("Baseline-only decisions:")
+        baseline_block, excl_block = tail_block.split("Procurement exclusion reasons:")
+        assert len([ln for ln in pairs_block.splitlines() if ln.startswith("  - ")]) == 5
+        assert len([ln for ln in baseline_block.splitlines() if ln.startswith("  - ")]) == 1
+        assert LABEL_FIRST_RECORDED_BASELINE in baseline_block
+        assert len([ln for ln in excl_block.splitlines() if ln.startswith("  - ")]) == 1
+        assert len([ln for ln in sec2.splitlines() if ln.startswith("  - ")]) == 5
+        assert len([ln for ln in sec3.splitlines() if ln.startswith("  - ")]) == 5
+
+    asyncio.run(run())
