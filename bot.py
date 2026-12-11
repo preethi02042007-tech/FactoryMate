@@ -48,6 +48,15 @@ from message_service import save_message
 from quote_parser import extract_quote
 from cost_service import get_supplier_cost_comparison
 from price_history import get_price_memory_summary, get_quotation_price_alert
+from rfq_extractor import (
+    build_rfq_specifications_text,
+    extract_rfq_requirement,
+    format_decimal_quantity,
+    format_extracted_rfq_confirmation,
+    format_rfq_quantity_text,
+    get_missing_required_rfq_fields,
+    validate_explicit_deadline,
+)
 from rfq_service import (
     create_rfq_draft,
     get_eligible_rfq_recipients,
@@ -473,12 +482,19 @@ async def _finalize_rfq_send(update, context, rfq_id):
 
     sent = result["sent"]
     failed = result["failed"]
+    ambiguous = result.get("ambiguous") or []
     excluded = result["excluded"]
 
     lines = [f"RFQ #{rfq_id} DELIVERY RESULT (Status: {result['status']})", ""]
     lines.append(f"Sent: {len(sent)}")
     for item in sent:
         lines.append(f"- {item['supplier_name']}: SENT")
+
+    if ambiguous:
+        lines.append("")
+        lines.append(f"Ambiguous (timeout — NOT auto-resent; verify manually): {len(ambiguous)}")
+        for item in ambiguous:
+            lines.append(f"- {item['supplier_name']}: AMBIGUOUS ({item['error']})")
 
     if failed:
         lines.append("")
@@ -492,7 +508,7 @@ async def _finalize_rfq_send(update, context, rfq_id):
         for item in excluded:
             lines.append(f"- {item['supplier_name']}: {item['reason']}")
 
-    if not sent and not failed:
+    if not sent and not failed and not ambiguous:
         lines.append("")
         lines.append("No messages were sent because no eligible non-owner registered supplier has a Telegram chat ID.")
 
@@ -550,38 +566,56 @@ async def on_text(update, context):
             save(chat_id, "out", "text", reply)
             return
 
-    # Handle interactive RFQ creation wizard for the owner.
+    # Handle interactive RFQ creation & extraction workflow for the owner.
     rfq_draft = context.user_data.get("rfq_draft")
     if rfq_draft is not None and _is_owner_private_update(update):
         step = rfq_draft.get("step")
-        if step == "material":
-            rfq_draft["material"] = message_text
-            rfq_draft["step"] = "quantity"
-            reply = "Enter quantity (for example: 200 kg):"
+        if step == "confirm_extracted":
+            reply = _handle_rfq_extracted_confirmation(context, chat_id, message_text)
+        elif step == "material":
+            if message_text.lower() == "manual":
+                reply = "Enter material name (for example: Mild Steel Sheet):"
+            elif _looks_like_full_rfq_requirement(message_text):
+                reply = _begin_rfq_extraction(context, message_text)
+            else:
+                rfq_draft["material"] = message_text
+                rfq_draft["step"] = "quantity"
+                reply = "Enter quantity with unit (for example: 200 kg or 100 pieces):"
         elif step == "quantity":
             rfq_draft["quantity"] = message_text
             rfq_draft["step"] = "specifications"
-            reply = "Enter specifications (or type 'Standard' if none):"
+            reply = "Enter specifications (grade/size, or type 'skip' if none):"
         elif step == "specifications":
-            rfq_draft["specifications"] = message_text
+            rfq_draft["specifications"] = (
+                "Not specified"
+                if message_text.lower() in ("skip", "-", "none")
+                else message_text
+            )
             rfq_draft["step"] = "required_by_date"
-            reply = "Enter required-by date (for example: 2026-12-15):"
+            reply = "Enter required-by date in YYYY-MM-DD (for example: 2026-12-20):"
         elif step == "required_by_date":
-            rfq_draft["required_by_date"] = message_text
-            context.user_data.pop("rfq_draft", None)
-            try:
-                rfq = create_rfq_draft(
-                    owner_telegram_id=chat_id,
-                    material=rfq_draft["material"],
-                    quantity=rfq_draft["quantity"],
-                    specifications=rfq_draft["specifications"],
-                    required_by_date=rfq_draft["required_by_date"],
+            valid_date, date_err = validate_explicit_deadline(message_text)
+            if date_err or not valid_date:
+                reply = (
+                    f"{date_err or 'Explicit YYYY-MM-DD date is required.'}\n"
+                    "Use /cancelrfq to cancel."
                 )
-                recipients = get_eligible_rfq_recipients(chat_id)
-                context.user_data["pending_rfq_id"] = rfq["id"]
-                reply = format_rfq_preview(rfq, recipients)
-            except ValueError as error:
-                reply = f"Could not create RFQ draft: {error}"
+            else:
+                rfq_draft["required_by_date"] = valid_date
+                context.user_data.pop("rfq_draft", None)
+                try:
+                    rfq = create_rfq_draft(
+                        owner_telegram_id=chat_id,
+                        material=rfq_draft["material"],
+                        quantity=rfq_draft["quantity"],
+                        specifications=rfq_draft["specifications"],
+                        required_by_date=rfq_draft["required_by_date"],
+                    )
+                    recipients = get_eligible_rfq_recipients(chat_id)
+                    context.user_data["pending_rfq_id"] = rfq["id"]
+                    reply = format_rfq_preview(rfq, recipients)
+                except ValueError as error:
+                    reply = f"Could not create RFQ draft: {error}"
         else:
             context.user_data.pop("rfq_draft", None)
             reply = "RFQ draft reset. Use /rfq to start again."
@@ -1384,6 +1418,20 @@ async def on_voice(update, context):
             save(m.chat_id, "out", "text", reply)
             return
 
+        rfq_draft = context.user_data.get("rfq_draft")
+        if (
+            rfq_draft is not None
+            and rfq_draft.get("step") in ("material", "awaiting_requirement")
+            and _is_owner_private_update(update)
+        ):
+            reply = (
+                f"VOICE TRANSCRIPTION ({method}):\n{transcription}\n\n"
+                + _begin_rfq_extraction(context, transcription)
+            )
+            await m.reply_text(reply)
+            save(m.chat_id, "out", "text", reply)
+            return
+
         reply = (
             "VOICE TRANSCRIPTION COMPLETED\n"
             f"Transcription method: {method}\n\n"
@@ -1612,6 +1660,142 @@ async def _ensure_owner(update):
 # AUTO-RFQ COMMANDS (OWNER ONLY)
 
 
+def _looks_like_full_rfq_requirement(text):
+    """Return True when free-text input contains quantity/deadline cues rather than a bare material name."""
+
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if len(cleaned.split()) >= 5 and re.search(r"\d", cleaned):
+        return True
+    if re.search(r"\b\d+(?:\.\d+)?\s*(?:kg|kgs|pcs?|pieces?|sheets?|meters?|nos?)\b", cleaned, re.IGNORECASE):
+        return True
+    return False
+
+
+def _begin_rfq_extraction(context, requirement_text, gemini_call=None):
+    extraction = extract_rfq_requirement(requirement_text, gemini_call=gemini_call)
+    if extraction["fallback_to_manual"]:
+        context.user_data["rfq_draft"] = {"step": "material"}
+        return (
+            "AUTO-EXTRACTION UNAVAILABLE — SWITCHING TO MANUAL RFQ WIZARD\n\n"
+            "No requirement fields were guessed.\n"
+            "Enter material name (for example: Mild Steel Sheet), or /cancelrfq:"
+        )
+
+    fields = extraction["fields"]
+    context.user_data["rfq_draft"] = {
+        "step": "confirm_extracted",
+        "fields": fields,
+        "deadline_error": extraction.get("deadline_error"),
+    }
+    return format_extracted_rfq_confirmation(
+        fields,
+        deadline_error=extraction.get("deadline_error"),
+    )
+
+
+def _apply_rfq_field_edit(fields, message_text):
+    if "=" not in message_text:
+        return None, None
+    key_raw, val_raw = message_text.split("=", 1)
+    key_map = {
+        "material": "material",
+        "grade": "grade",
+        "size": "size_or_thickness",
+        "thickness": "size_or_thickness",
+        "specs": "size_or_thickness",
+        "spec": "size_or_thickness",
+        "size_or_thickness": "size_or_thickness",
+        "qty": "quantity",
+        "quantity": "quantity",
+        "unit": "unit",
+        "deadline": "deadline",
+        "date": "deadline",
+    }
+    target = key_map.get(key_raw.strip().lower())
+    if not target:
+        return (
+            f"Unknown field '{key_raw.strip()}'. "
+            "Use material, grade, size, quantity, unit, or deadline.",
+            None,
+        )
+
+    val_clean = val_raw.strip()
+    if target == "quantity":
+        qty_dec = to_decimal(val_clean, "quantity", allow_zero=False)
+        fields["quantity"] = qty_dec
+        return None, None
+
+    if target == "deadline":
+        if val_clean.lower() in ("", "none", "null", "clear"):
+            fields["deadline"] = None
+            return None, None
+        valid_iso, date_err = validate_explicit_deadline(val_clean)
+        if date_err:
+            fields["deadline"] = None
+            return None, date_err
+        fields["deadline"] = valid_iso
+        return None, None
+
+    fields[target] = None if val_clean.lower() in ("", "none", "null", "skip") else val_clean
+    return None, None
+
+
+def _handle_rfq_extracted_confirmation(context, owner_chat_id, message_text):
+    draft = context.user_data.get("rfq_draft") or {}
+    fields = draft.get("fields") or {}
+    upper = message_text.strip().upper()
+
+    if upper in ("CANCEL", "NO"):
+        context.user_data.pop("rfq_draft", None)
+        return "RFQ extraction draft cancelled. No RFQ was created."
+
+    if upper in ("CONFIRM", "YES"):
+        missing_req = get_missing_required_rfq_fields(fields)
+        if missing_req:
+            return format_extracted_rfq_confirmation(
+                fields,
+                deadline_error=draft.get("deadline_error"),
+            )
+
+        quantity_text = format_rfq_quantity_text(fields["quantity"], fields["unit"])
+        specs_text = build_rfq_specifications_text(
+            fields.get("grade"),
+            fields.get("size_or_thickness"),
+        )
+        try:
+            rfq = create_rfq_draft(
+                owner_telegram_id=owner_chat_id,
+                material=fields["material"],
+                quantity=quantity_text,
+                specifications=specs_text,
+                required_by_date=fields["deadline"],
+            )
+        except ValueError as error:
+            return f"Could not create RFQ draft: {error}"
+
+        context.user_data.pop("rfq_draft", None)
+        recipients = get_eligible_rfq_recipients(owner_chat_id)
+        context.user_data["pending_rfq_id"] = rfq["id"]
+        return format_rfq_preview(rfq, recipients)
+
+    if "=" in message_text:
+        try:
+            err_msg, deadline_err = _apply_rfq_field_edit(fields, message_text)
+        except (ValueError, TypeError) as error:
+            return f"Invalid field value: {error}"
+        if err_msg:
+            return err_msg
+        draft["deadline_error"] = deadline_err
+        return format_extracted_rfq_confirmation(fields, deadline_error=deadline_err)
+
+    return format_extracted_rfq_confirmation(
+        fields,
+        deadline_error=draft.get("deadline_error"),
+    )
+
+
 async def rfq_command(update, context):
     if not await _ensure_owner(update):
         return
@@ -1620,37 +1804,43 @@ async def rfq_command(update, context):
     raw_args = " ".join(context.args or []).strip()
 
     if raw_args:
-        parts = [part.strip() for part in raw_args.split("|")]
-        if len(parts) == 3:
-            material, quantity, required_by_date = parts
-            specifications = "Standard specification"
-        elif len(parts) == 4:
-            material, quantity, specifications, required_by_date = parts
-        else:
-            await update.message.reply_text(
-                "Invalid /rfq format.\n\n"
-                "Use:\n"
-                "/rfq Material | Quantity | Specifications | Required-by date\n"
-                "Example: /rfq Mild Steel Sheet | 200 kg | 2mm thickness | 2026-12-15\n\n"
-                "Or send /rfq with no arguments for step-by-step entry."
-            )
+        if "|" in raw_args:
+            parts = [part.strip() for part in raw_args.split("|")]
+            if len(parts) == 3:
+                material, quantity, required_by_date = parts
+                specifications = "Not specified"
+            elif len(parts) == 4:
+                material, quantity, specifications, required_by_date = parts
+            else:
+                await update.message.reply_text(
+                    "Invalid /rfq format.\n\n"
+                    "Use:\n"
+                    "/rfq Material | Quantity | Specifications | Required-by date\n"
+                    "Example: /rfq Mild Steel Sheet | 200 kg | 2mm thickness | 2026-12-20\n\n"
+                    "Or send /rfq <requirement text> or /rfq with no arguments."
+                )
+                return
+
+            try:
+                rfq = create_rfq_draft(
+                    owner_telegram_id=chat_id,
+                    material=material,
+                    quantity=quantity,
+                    specifications=specifications,
+                    required_by_date=required_by_date,
+                )
+            except ValueError as error:
+                await update.message.reply_text(f"Could not create RFQ draft: {error}")
+                return
+
+            recipients = get_eligible_rfq_recipients(chat_id)
+            context.user_data["pending_rfq_id"] = rfq["id"]
+            reply = format_rfq_preview(rfq, recipients)
+            await update.message.reply_text(reply)
+            save(chat_id, "out", "text", reply)
             return
 
-        try:
-            rfq = create_rfq_draft(
-                owner_telegram_id=chat_id,
-                material=material,
-                quantity=quantity,
-                specifications=specifications,
-                required_by_date=required_by_date,
-            )
-        except ValueError as error:
-            await update.message.reply_text(f"Could not create RFQ draft: {error}")
-            return
-
-        recipients = get_eligible_rfq_recipients(chat_id)
-        context.user_data["pending_rfq_id"] = rfq["id"]
-        reply = format_rfq_preview(rfq, recipients)
+        reply = _begin_rfq_extraction(context, raw_args)
         await update.message.reply_text(reply)
         save(chat_id, "out", "text", reply)
         return
@@ -1658,7 +1848,8 @@ async def rfq_command(update, context):
     context.user_data["rfq_draft"] = {"step": "material"}
     reply = (
         "CREATING NEW RFQ DRAFT\n\n"
-        "Enter material name (for example: Mild Steel Sheet).\n"
+        "Enter material name (for example: Mild Steel Sheet), "
+        "or send a voice note / full requirement sentence.\n"
         "Use /cancelrfq to cancel."
     )
     await update.message.reply_text(reply)
@@ -2044,12 +2235,19 @@ async def retry_rfq_command(update, context):
 
     sent = result["sent"]
     failed = result["failed"]
+    ambiguous = result.get("ambiguous") or []
     skipped = result.get("skipped") or []
 
     lines = [f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})", ""]
     lines.append(f"Retried Sent: {len(sent)}")
     for item in sent:
         lines.append(f"- {item['supplier_name']}: SENT")
+
+    if ambiguous:
+        lines.append("")
+        lines.append(f"Ambiguous (timeout — NOT auto-resent): {len(ambiguous)}")
+        for item in ambiguous:
+            lines.append(f"- {item['supplier_name']}: AMBIGUOUS ({item['error']})")
 
     if failed:
         lines.append("")

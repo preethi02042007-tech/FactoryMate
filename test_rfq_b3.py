@@ -412,3 +412,273 @@ def test_10_hindi_rfq_ordinary_text_reply_links_to_rfq(tmp_path, monkeypatch):
     saved_quotes = quotation_service.get_all_quotations()
     assert len(saved_quotes) == 1
     assert saved_quotes[0]["rfq_id"] == rfq["id"]
+
+
+# ============================================================
+# 3. BOT /rfq TEXT & VOICE WORKFLOW TESTS (MOCKED GEMINI/TG)
+# ============================================================
+
+
+def _make_bot_update(
+    chat_id,
+    text="",
+    message_id=101,
+    *,
+    chat_type="private",
+    user_id=None,
+    is_bot=False,
+    voice_bytes=None,
+):
+    reply_mock = AsyncMock()
+    resolved_user_id = chat_id if user_id is None else user_id
+    voice = None
+    if voice_bytes is not None:
+        async def _download(path):
+            with open(path, "wb") as f:
+                f.write(voice_bytes)
+
+        async def _get_file():
+            return SimpleNamespace(download_to_drive=_download)
+
+        voice = SimpleNamespace(get_file=_get_file)
+
+    msg = SimpleNamespace(
+        chat_id=chat_id,
+        text=text,
+        message_id=message_id,
+        voice=voice,
+        reply_text=reply_mock,
+    )
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=resolved_user_id, is_bot=is_bot),
+        message=msg,
+    )
+
+
+def _make_bot_context(args=None):
+    return SimpleNamespace(
+        args=list(args or []),
+        user_data={},
+        bot=SimpleNamespace(send_message=AsyncMock()),
+    )
+
+
+def test_11_bot_owner_text_rfq_extraction_edit_confirm_and_send(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s_en = supplier_service.register_supplier("Ravi", "Ravi Metals", "+919811110101", telegram_chat_id=670001)
+    supplier_service.record_supplier_opt_in(670001)
+    supplier_service.set_supplier_language(s_en, "en", OWNER_ID)
+
+    s_hi = supplier_service.register_supplier("Suresh", "Suresh Steels", "+919811110102", telegram_chat_id=670002)
+    supplier_service.record_supplier_opt_in(670002)
+    supplier_service.set_supplier_language(s_hi, "hi", OWNER_ID)
+
+    monkeypatch.setattr(
+        "rfq_extractor._default_gemini_call",
+        lambda _p: json.dumps({
+            "material": "MS Bracket",
+            "grade": None,
+            "size_or_thickness": None,
+            "quantity": 100,
+            "unit": "pieces",
+            "deadline": "2026-12-25",
+        }),
+    )
+
+    ctx = _make_bot_context(args=["Need", "100", "brackets", "by", "2026-12-25"])
+    u1 = _make_bot_update(OWNER_ID)
+    asyncio.run(bot.rfq_command(u1, ctx))
+
+    r1 = u1.message.reply_text.call_args[0][0]
+    assert "Missing specifications" in r1
+    assert "Not specified" in r1
+    assert ctx.bot.send_message.await_count == 0
+    assert rfq_service.get_recent_rfqs() == []
+
+    # Owner adds missing grade and size
+    u_edit1 = _make_bot_update(OWNER_ID, text="grade=SS304")
+    asyncio.run(bot.on_text(u_edit1, ctx))
+    u_edit2 = _make_bot_update(OWNER_ID, text="size=2mm")
+    asyncio.run(bot.on_text(u_edit2, ctx))
+    assert "Grade: SS304" in u_edit2.message.reply_text.call_args[0][0]
+    assert "Size / Thickness: 2mm" in u_edit2.message.reply_text.call_args[0][0]
+
+    # Owner confirms extraction -> creates DRAFT RFQ + bilingual preview (still not sent!)
+    u_conf = _make_bot_update(OWNER_ID, text="CONFIRM")
+    asyncio.run(bot.on_text(u_conf, ctx))
+    preview = u_conf.message.reply_text.call_args[0][0]
+    assert "RFQ PREVIEW" in preview
+    assert "Message to send (EN):" in preview
+    assert "Message to send (HI):" in preview
+    assert "1. Rate per piece" in preview
+    assert "1. प्रति piece रेट (Rate per piece)" in preview
+    assert ctx.bot.send_message.await_count == 0
+
+    rfq_id = ctx.user_data["pending_rfq_id"]
+    assert rfq_service.get_rfq_by_id(rfq_id)["status"] == "DRAFT"
+
+    # Owner explicitly confirms send -> /confirmrfq
+    ctx.args = []
+    u_send = _make_bot_update(OWNER_ID)
+    asyncio.run(bot.confirm_rfq_command(u_send, ctx))
+    assert ctx.bot.send_message.await_count == 2
+    sent_by_chat = {
+        call.kwargs["chat_id"]: call.kwargs["text"]
+        for call in ctx.bot.send_message.await_args_list
+    }
+    assert "REQUEST FOR QUOTATION" in sent_by_chat[670001]
+    assert "1. Rate per piece" in sent_by_chat[670001]
+    assert "कोटेशन का अनुरोध" in sent_by_chat[670002]
+    assert "प्रति piece रेट" in sent_by_chat[670002]
+
+
+def test_12_bot_owner_voice_rfq_extraction_private_owner_only(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr(
+        bot,
+        "transcribe_voice_gemini",
+        lambda _p: "Need 200 kg mild steel sheet 2mm IS2062 by 2026-12-29",
+    )
+    monkeypatch.setattr(
+        "rfq_extractor._default_gemini_call",
+        lambda _p: json.dumps({
+            "material": "Mild Steel Sheet",
+            "grade": "IS2062",
+            "size_or_thickness": "2mm",
+            "quantity": 200,
+            "unit": "kg",
+            "deadline": "2026-12-29",
+        }),
+    )
+
+    ctx = _make_bot_context()
+    asyncio.run(bot.rfq_command(_make_bot_update(OWNER_ID), ctx))
+
+    u_voice = _make_bot_update(OWNER_ID, message_id=201, voice_bytes=b"ogg-audio")
+    asyncio.run(bot.on_voice(u_voice, ctx))
+    reply = u_voice.message.reply_text.call_args[0][0]
+    assert "VOICE TRANSCRIPTION" in reply
+    assert "EXTRACTED RFQ REQUIREMENT" in reply
+    assert "Material: Mild Steel Sheet" in reply
+    assert rfq_service.get_recent_rfqs() == []  # not created until owner confirms
+
+    u_confirm = _make_bot_update(OWNER_ID, text="CONFIRM")
+    asyncio.run(bot.on_text(u_confirm, ctx))
+    assert "RFQ PREVIEW" in u_confirm.message.reply_text.call_args[0][0]
+    assert len(rfq_service.get_recent_rfqs()) == 1
+
+    # Non-owner voice note does not trigger RFQ extraction
+    ctx_other = _make_bot_context()
+    ctx_other.user_data["rfq_draft"] = {"step": "material"}
+    u_other_voice = _make_bot_update(888999, message_id=202, voice_bytes=b"ogg-audio")
+    asyncio.run(bot.on_voice(u_other_voice, ctx_other))
+    assert "EXTRACTED RFQ REQUIREMENT" not in u_other_voice.message.reply_text.call_args[0][0]
+
+
+def test_13_bot_relative_deadline_and_missing_specs_require_explicit_owner_input(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(
+        "rfq_extractor._default_gemini_call",
+        lambda _p: json.dumps({
+            "material": "Mild Steel Sheet",
+            "grade": None,
+            "size_or_thickness": None,
+            "quantity": 200,
+            "unit": "kg",
+            "deadline": "next Friday",
+        }),
+    )
+
+    ctx = _make_bot_context(args=["Need", "200", "kg", "MS", "sheet", "next", "Friday"])
+    u1 = _make_bot_update(OWNER_ID)
+    asyncio.run(bot.rfq_command(u1, ctx))
+    r1 = u1.message.reply_text.call_args[0][0]
+    assert "DEADLINE NOTICE" in r1
+    assert "YYYY-MM-DD" in r1
+    assert "Missing specifications" in r1
+
+    # CONFIRM blocked until explicit YYYY-MM-DD deadline is given
+    u_try = _make_bot_update(OWNER_ID, text="CONFIRM")
+    asyncio.run(bot.on_text(u_try, ctx))
+    assert "Missing required fields: deadline" in u_try.message.reply_text.call_args[0][0]
+    assert rfq_service.get_recent_rfqs() == []
+
+    # Relative edit also rejected
+    u_rel = _make_bot_update(OWNER_ID, text="deadline=by Friday")
+    asyncio.run(bot.on_text(u_rel, ctx))
+    assert "DEADLINE NOTICE" in u_rel.message.reply_text.call_args[0][0]
+    assert rfq_service.get_recent_rfqs() == []
+
+    # Explicit YYYY-MM-DD allows draft creation
+    u_ok_date = _make_bot_update(OWNER_ID, text="deadline=2026-12-30")
+    asyncio.run(bot.on_text(u_ok_date, ctx))
+    u_conf = _make_bot_update(OWNER_ID, text="CONFIRM")
+    asyncio.run(bot.on_text(u_conf, ctx))
+    assert "RFQ PREVIEW" in u_conf.message.reply_text.call_args[0][0]
+    assert "WARNING: Specifications are 'Not specified'" in u_conf.message.reply_text.call_args[0][0]
+    rfqs = rfq_service.get_recent_rfqs()
+    assert len(rfqs) == 1
+    assert rfqs[0]["required_by_date"] == "2026-12-30"
+    assert rfqs[0]["specifications"] == "Not specified"
+
+
+def test_14_bot_extraction_double_failure_falls_back_to_manual_wizard(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    monkeypatch.setattr("rfq_extractor._default_gemini_call", lambda _p: "bad json")
+    ctx = _make_bot_context(args=["Need", "200", "kg", "MS", "sheet"])
+    u1 = _make_bot_update(OWNER_ID)
+    asyncio.run(bot.rfq_command(u1, ctx))
+
+    assert "SWITCHING TO MANUAL RFQ WIZARD" in u1.message.reply_text.call_args[0][0]
+    assert ctx.user_data["rfq_draft"]["step"] == "material"
+
+    # Owner completes manual wizard cleanly
+    asyncio.run(bot.on_text(_make_bot_update(OWNER_ID, text="Copper"), ctx))
+    asyncio.run(bot.on_text(_make_bot_update(OWNER_ID, text="50 kg"), ctx))
+    asyncio.run(bot.on_text(_make_bot_update(OWNER_ID, text="skip"), ctx))
+    u_final = _make_bot_update(OWNER_ID, text="2026-12-31")
+    asyncio.run(bot.on_text(u_final, ctx))
+    assert "RFQ PREVIEW" in u_final.message.reply_text.call_args[0][0]
+    rfq = rfq_service.get_recent_rfqs()[0]
+    assert rfq["specifications"] == "Not specified"
+
+
+def test_15_bot_pipe_format_and_manual_wizard_preserved(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    ctx1 = _make_bot_context(args=["Copper", "|", "50", "kg", "|", "2026-12-30"])
+    u1 = _make_bot_update(OWNER_ID)
+    asyncio.run(bot.rfq_command(u1, ctx1))
+    assert "RFQ PREVIEW" in u1.message.reply_text.call_args[0][0]
+    rfq1 = rfq_service.get_rfq_by_id(ctx1.user_data["pending_rfq_id"])
+    assert rfq1["specifications"] == "Not specified"
+
+    ctx2 = _make_bot_context(args=["MS", "Sheet", "|", "100", "kg", "|", "2mm", "|", "2026-12-31"])
+    u2 = _make_bot_update(OWNER_ID)
+    asyncio.run(bot.rfq_command(u2, ctx2))
+    rfq2 = rfq_service.get_rfq_by_id(ctx2.user_data["pending_rfq_id"])
+    assert rfq2["specifications"] == "2mm"
+
+
+def test_16_bot_non_owner_refused_for_rfq_text_voice_and_confirm(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    for upd in (
+        _make_bot_update(888777),
+        _make_bot_update(OWNER_ID, chat_type="group"),
+    ):
+        ctx = _make_bot_context(args=["Need", "100", "kg", "MS", "sheet", "by", "2026-12-25"])
+        asyncio.run(bot.rfq_command(upd, ctx))
+        assert "Unauthorized" in upd.message.reply_text.call_args[0][0]
+        assert rfq_service.get_recent_rfqs() == []
+
+    # Non-owner cannot confirm
+    u_conf = _make_bot_update(888777)
+    asyncio.run(bot.confirm_rfq_command(u_conf, _make_bot_context(args=["1"])))
+    assert "Unauthorized" in u_conf.message.reply_text.call_args[0][0]
