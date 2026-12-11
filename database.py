@@ -32,6 +32,12 @@ ENQUIRY_TABLES = (
 
 ADDITIVE_SCHEMA_TABLES = QUOTING_TABLES + ENQUIRY_TABLES
 
+SUPPLIER_OPTIN_COLUMNS = (
+    "opted_in",
+    "opt_in_confirmed_at",
+    "preferred_language",
+)
+
 
 def backup_database_file(db_path=None, label="before_migration"):
     """Create and verify a SQLite backup copy before applying schema migrations."""
@@ -90,14 +96,29 @@ def _backup_if_migration_needed(db_path=None):
     if not existing_tables or "suppliers" not in existing_tables:
         return None
 
-    if all(table in existing_tables for table in ADDITIVE_SCHEMA_TABLES):
+    probe_conn = sqlite3.connect(target, timeout=30)
+    try:
+        supplier_columns = {
+            row[1]
+            for row in probe_conn.execute("PRAGMA table_info(suppliers)").fetchall()
+        }
+    finally:
+        probe_conn.close()
+
+    missing_tables = [table for table in ADDITIVE_SCHEMA_TABLES if table not in existing_tables]
+    missing_supplier_cols = [
+        col for col in SUPPLIER_OPTIN_COLUMNS if col not in supplier_columns
+    ]
+
+    if not missing_tables and not missing_supplier_cols:
         return None
 
-    label = (
-        "before_quoting_migration"
-        if any(table not in existing_tables for table in QUOTING_TABLES)
-        else "before_enquiry_migration"
-    )
+    if any(table not in existing_tables for table in QUOTING_TABLES):
+        label = "before_quoting_migration"
+    elif any(table not in existing_tables for table in ENQUIRY_TABLES):
+        label = "before_enquiry_migration"
+    else:
+        label = "before_supplier_optin_migration"
     backup_path = backup_database_file(target, label=label)
     if backup_path is None or not Path(backup_path).exists():
         raise RuntimeError(
@@ -129,9 +150,43 @@ def initialize_database():
                 company_name TEXT,
                 phone_number TEXT,
                 telegram_chat_id INTEGER,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                opted_in INTEGER NOT NULL DEFAULT 0,
+                opt_in_confirmed_at TEXT,
+                preferred_language TEXT NOT NULL DEFAULT 'en'
+                    CHECK (preferred_language IN ('en', 'hi'))
             )
         """)
+
+        # ----------------------------------------------------
+        # SUPPLIER CONSENT & LANGUAGE MIGRATIONS (ADDITIVE)
+        # ----------------------------------------------------
+
+        supplier_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(suppliers)"
+            ).fetchall()
+        }
+
+        if "opted_in" not in supplier_columns:
+            connection.execute("""
+                ALTER TABLE suppliers
+                ADD COLUMN opted_in INTEGER NOT NULL DEFAULT 0
+            """)
+
+        if "opt_in_confirmed_at" not in supplier_columns:
+            connection.execute("""
+                ALTER TABLE suppliers
+                ADD COLUMN opt_in_confirmed_at TEXT
+            """)
+
+        if "preferred_language" not in supplier_columns:
+            connection.execute("""
+                ALTER TABLE suppliers
+                ADD COLUMN preferred_language TEXT NOT NULL DEFAULT 'en'
+                    CHECK (preferred_language IN ('en', 'hi'))
+            """)
 
         # QUOTATIONS TABLE
 

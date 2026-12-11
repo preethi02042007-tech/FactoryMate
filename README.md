@@ -341,6 +341,8 @@ The business owner reviews and approves purchases.
 
 FactoryMate does not independently award supplier contracts, place purchases or make payments.
 
+**Limitation (Supplier Opt-In):** Supplier opt-in is currently per supplier, with a single-owner assumption (`FACTORYMATE_OWNER_TELEGRAM_ID`).
+
 ## 12. Current Development Status
 
 | Module                           | Status                                                                 |

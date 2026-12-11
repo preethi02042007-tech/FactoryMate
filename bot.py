@@ -20,10 +20,18 @@ from telegram.ext import (
 
 from database import initialize_database
 from supplier_service import (
+    CONSENT_OPTIN_REPLY,
+    CONSENT_STOP_ACTIVE_QUOTE_REPLY,
+    CONSENT_STOP_REPLY,
     get_all_suppliers,
     get_supplier_by_telegram_id,
     register_supplier,
     link_telegram_account,
+    record_supplier_opt_in,
+    record_supplier_opt_out,
+    send_optin_invitation,
+    set_supplier_language,
+    set_supplier_opted_out_by_owner,
     validate_supplier_registration,
     validate_telegram_link,
     mask_telegram_id,
@@ -671,6 +679,56 @@ async def on_text(update, context):
         else:
             context.user_data.pop("supplier_link_draft", None)
             reply = "Supplier linking draft reset. Use /linksupplier to start again."
+
+        await m.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    # Handle supplier consent messages (OPTIN / CONFIRM OPTIN / STOP) without breaking quote flows.
+    normalized_consent = " ".join(message_text.strip().upper().split())
+    if normalized_consent in ("OPTIN", "CONFIRM OPTIN", "STOP"):
+        if _is_owner_private_update(update):
+            logging.info(
+                "Ignored %s message from owner private chat %s; owner account cannot act as a supplier.",
+                normalized_consent,
+                mask_telegram_id(chat_id),
+            )
+            return
+
+        chat = getattr(update, "effective_chat", None)
+        user = getattr(update, "effective_user", None)
+        if (
+            chat is None
+            or getattr(chat, "type", None) != ChatType.PRIVATE
+            or (user is not None and getattr(user, "is_bot", False))
+            or (
+                user is not None
+                and getattr(user, "id", None) is not None
+                and int(user.id) != int(chat_id)
+            )
+        ):
+            logging.info(
+                "Ignored %s message from non-private or mismatched chat %s.",
+                normalized_consent,
+                mask_telegram_id(chat_id),
+            )
+            return
+
+        if normalized_consent in ("OPTIN", "CONFIRM OPTIN"):
+            outcome = record_supplier_opt_in(chat_id)
+            if not outcome["accepted"]:
+                return
+            reply = CONSENT_OPTIN_REPLY
+        else:
+            outcome = record_supplier_opt_out(chat_id)
+            if not outcome["accepted"]:
+                return
+            has_active_clarification = context.user_data.get("completion_quote_id") is not None
+            reply = (
+                CONSENT_STOP_ACTIVE_QUOTE_REPLY
+                if has_active_clarification
+                else CONSENT_STOP_REPLY
+            )
 
         await m.reply_text(reply)
         save(chat_id, "out", "text", reply)
@@ -2284,6 +2342,96 @@ async def cancel_supplier_command(update, context):
     save(update.effective_chat.id, "out", "text", reply)
 
 
+async def invite_optin_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if len(args) != 1:
+        reply = "Invalid format. Use: /inviteoptin <supplier_id>"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    async def _send_telegram(target_chat_id, text):
+        await context.bot.send_message(chat_id=target_chat_id, text=text)
+
+    try:
+        result = await send_optin_invitation(args[0], chat_id, _send_telegram)
+        sup = result["supplier"]
+        label = sup.get("company_name") or sup.get("supplier_name") or f"Supplier #{sup['id']}"
+        reply = (
+            f"Opt-in invitation sent to {label} (Supplier #{sup['id']}, "
+            f"Telegram {mask_telegram_id(sup.get('telegram_chat_id'))}).\n"
+            "Supplier remains opted out until they reply OPTIN."
+        )
+    except (ValueError, PermissionError) as error:
+        reply = f"Could not send opt-in invitation: {error}"
+    except Exception as error:
+        logging.warning(
+            "Failed sending opt-in invitation for supplier %s: %s",
+            args[0],
+            error,
+        )
+        reply = f"Failed to deliver opt-in invitation via Telegram: {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def opt_out_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if len(args) != 1:
+        reply = "Invalid format. Use: /optout <supplier_id>"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    try:
+        updated = set_supplier_opted_out_by_owner(args[0], chat_id)
+        label = updated.get("company_name") or updated.get("supplier_name") or f"Supplier #{updated['id']}"
+        reply = (
+            f"Supplier #{updated['id']} ({label}) is now opted out of RFQs (opted_in=0). "
+            "No message was sent to the supplier."
+        )
+    except (ValueError, PermissionError) as error:
+        reply = f"Could not opt out supplier: {error}"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def set_lang_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if len(args) != 2:
+        reply = "Invalid format. Use: /setlang <supplier_id> en|hi"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    try:
+        updated = set_supplier_language(args[0], args[1], chat_id)
+        label = updated.get("company_name") or updated.get("supplier_name") or f"Supplier #{updated['id']}"
+        reply = (
+            f"Updated language preference for Supplier #{updated['id']} ({label}) "
+            f"to '{updated['preferred_language']}'."
+        )
+    except (ValueError, PermissionError) as error:
+        reply = f"Could not update supplier language: {error}\nUse: /setlang <supplier_id> en|hi"
+
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
 # START COMMAND
 
 async def start(update, context):
@@ -2302,6 +2450,7 @@ async def start(update, context):
         "/enquiry, /approvequestions, /editquestions, /cancelenquiry\n"
         "/rfq, /confirmrfq, /retryrfq <id>, /cancelrfq, /rfqs\n"
         "/registersupplier, /linksupplier, /confirmsupplier, /cancelsupplier\n"
+        "/inviteoptin <id>, /optout <id>, /setlang <id> en|hi\n"
         "/compare <material>, /pricehistory [material], /savings [days]\n"
         "/propose <quotation_id>, /pending, /approve <id>, /reject <id>, /decisions"
     )
@@ -3436,6 +3585,9 @@ def _get_command_handlers():
         ("linksupplier", link_supplier_command),
         ("confirmsupplier", confirm_supplier_command),
         ("cancelsupplier", cancel_supplier_command),
+        ("inviteoptin", invite_optin_command),
+        ("optout", opt_out_command),
+        ("setlang", set_lang_command),
         ("compare", compare_command),
         ("pricehistory", price_history_command),
         ("propose", propose_command),

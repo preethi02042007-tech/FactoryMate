@@ -66,6 +66,14 @@ def get_eligible_rfq_recipients(owner_telegram_id=None):
             })
             continue
 
+        if int(supplier.get("opted_in") or 0) != 1:
+            excluded.append({
+                "supplier_id": supplier["id"],
+                "supplier_name": label,
+                "reason": "Supplier has not opted in to Telegram RFQs",
+            })
+            continue
+
         eligible.append({
             "supplier_id": supplier["id"],
             "supplier_name": supplier.get("supplier_name"),

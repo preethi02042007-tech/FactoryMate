@@ -1,8 +1,13 @@
 
+from datetime import datetime, timezone
+import inspect
+import json
+import logging
 import os
 import re
 
 from database import get_connection
+from message_service import save_message
 
 
 # FACTORYMATE SUPPLIER SERVICE
@@ -384,6 +389,423 @@ def link_telegram_account(supplier_id, chat_id, owner_telegram_id=None):
 
         return True
 
+    finally:
+        connection.close()
+
+
+# ============================================================
+# SUPPLIER CONSENT & LANGUAGE PREFERENCES (B2)
+# ============================================================
+
+ALLOWED_SUPPLIER_LANGUAGES = ("en", "hi")
+CONSENT_OPTIN_REPLY = (
+    "Thank you! You are now opted in to receive FactoryMate RFQ requests on Telegram. "
+    "Reply STOP at any time to opt out."
+)
+CONSENT_STOP_REPLY = (
+    "You have been opted out of RFQs. Reply OPTIN if you wish to re-subscribe later."
+)
+CONSENT_STOP_ACTIVE_QUOTE_REPLY = "You are opted out of RFQs. Your open quote is unchanged."
+
+
+def build_optin_invitation_message():
+    """Return plain-Python supplier opt-in invitation text (no LLM, no private data)."""
+
+    return (
+        "Hello! FactoryMate can send you manufacturing material RFQs through Telegram. "
+        "Participation is voluntary, and receiving this invitation does not opt you in. "
+        "If you agree to receive RFQs, reply OPTIN. "
+        "To stop receiving RFQs at any time, reply STOP."
+    )
+
+
+def _require_owner_id(owner_telegram_id):
+    configured_owner = get_configured_owner_telegram_id()
+    if configured_owner is None:
+        raise PermissionError(
+            "FACTORYMATE_OWNER_TELEGRAM_ID is not configured."
+        )
+    if (
+        owner_telegram_id is None
+        or isinstance(owner_telegram_id, bool)
+    ):
+        raise PermissionError(
+            "Unauthorized: only the configured factory owner can perform this action."
+        )
+    try:
+        actor_int = int(owner_telegram_id)
+    except (TypeError, ValueError) as exc:
+        raise PermissionError(
+            "Unauthorized: only the configured factory owner can perform this action."
+        ) from exc
+    if actor_int != int(configured_owner):
+        raise PermissionError(
+            "Unauthorized: only the configured factory owner can perform this action."
+        )
+    return int(configured_owner)
+
+
+def _parse_positive_supplier_id(supplier_id):
+    if supplier_id is None or isinstance(supplier_id, bool):
+        raise ValueError("Supplier ID must be a positive integer.")
+    try:
+        sup_id = int(str(supplier_id).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Supplier ID must be a positive integer.") from exc
+    if sup_id <= 0:
+        raise ValueError("Supplier ID must be a positive integer.")
+    return sup_id
+
+
+def _log_consent_audit_event(
+    event_type,
+    supplier_id,
+    telegram_chat_id=None,
+    *,
+    direction="out",
+):
+    """Record a masked consent audit event via logging and the existing messages table."""
+
+    masked_id = mask_telegram_id(telegram_chat_id)
+    timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    payload = {
+        "event_type": str(event_type),
+        "timestamp_utc": timestamp_utc,
+        "masked_telegram_id": masked_id,
+        "supplier_id": int(supplier_id) if supplier_id is not None else None,
+    }
+    logging.info(
+        "Consent audit: event=%s supplier_id=%s telegram=%s timestamp_utc=%s",
+        payload["event_type"],
+        payload["supplier_id"],
+        masked_id,
+        timestamp_utc,
+    )
+    save_message(
+        chat_id=None,
+        direction=direction,
+        kind="consent_audit",
+        text=json.dumps(payload, ensure_ascii=False),
+        channel="telegram",
+        sender_id=masked_id,
+    )
+    return payload
+
+
+def get_unique_supplier_by_telegram_id(chat_id):
+    """Return (supplier_dict, None) only when chat_id uniquely matches a non-owner supplier."""
+
+    try:
+        parsed_chat_id = validate_telegram_chat_id(chat_id)
+    except ValueError:
+        return None, "invalid_chat_id"
+
+    owner_id = get_configured_owner_telegram_id()
+    if owner_id is not None and parsed_chat_id == int(owner_id):
+        return None, "owner_account"
+
+    connection = get_connection()
+    try:
+        rows = connection.execute(
+            "SELECT * FROM suppliers WHERE telegram_chat_id = ? ORDER BY id",
+            (parsed_chat_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+
+    if not rows:
+        return None, "unlinked_account"
+    if len(rows) > 1:
+        return None, "ambiguous_link"
+    return dict(rows[0]), None
+
+
+async def send_optin_invitation(supplier_id, owner_telegram_id, send_callable):
+    """Send an explicit owner-initiated opt-in invitation without auto-opting in."""
+
+    _require_owner_id(owner_telegram_id)
+    sup_id = _parse_positive_supplier_id(supplier_id)
+
+    supplier = get_supplier_by_id(sup_id)
+    if not supplier:
+        raise ValueError(f"Supplier #{sup_id} was not found.")
+
+    raw_chat_id = supplier.get("telegram_chat_id")
+    if raw_chat_id is None:
+        raise ValueError(
+            f"Supplier #{sup_id} does not have a linked Telegram chat ID."
+        )
+    try:
+        target_chat_id = validate_telegram_chat_id(raw_chat_id)
+    except ValueError as exc:
+        raise ValueError(
+            f"Supplier #{sup_id} has an invalid linked Telegram chat ID."
+        ) from exc
+
+    owner_id = get_configured_owner_telegram_id()
+    if owner_id is not None and target_chat_id == int(owner_id):
+        raise ValueError(
+            "Cannot send a supplier invitation to the configured factory owner account."
+        )
+
+    invite_text = build_optin_invitation_message()
+    result = send_callable(target_chat_id, invite_text)
+    if inspect.isawaitable(result):
+        await result
+
+    save_message(
+        chat_id=target_chat_id,
+        direction="out",
+        kind="optin_invite",
+        text=invite_text,
+        channel="telegram",
+    )
+    audit = _log_consent_audit_event(
+        "CONSENT_INVITE_SENT",
+        sup_id,
+        target_chat_id,
+        direction="out",
+    )
+    return {
+        "supplier": get_supplier_by_id(sup_id),
+        "invite_text": invite_text,
+        "audit": audit,
+    }
+
+
+def record_supplier_opt_in(chat_id):
+    """Record explicit OPTIN confirmation from a uniquely linked non-owner supplier."""
+
+    supplier, reason = get_unique_supplier_by_telegram_id(chat_id)
+    if supplier is None:
+        logging.info(
+            "Ignored OPTIN message from %s (reason=%s).",
+            mask_telegram_id(chat_id),
+            reason,
+        )
+        return {"accepted": False, "reason": reason, "supplier": None}
+
+    parsed_chat_id = int(supplier["telegram_chat_id"])
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute(
+            "SELECT * FROM suppliers WHERE telegram_chat_id = ? ORDER BY id",
+            (parsed_chat_id,),
+        ).fetchall()
+        if len(rows) != 1:
+            connection.rollback()
+            ambiguous_reason = "ambiguous_link" if len(rows) > 1 else "unlinked_account"
+            logging.info(
+                "Ignored OPTIN message from %s (reason=%s).",
+                mask_telegram_id(chat_id),
+                ambiguous_reason,
+            )
+            return {"accepted": False, "reason": ambiguous_reason, "supplier": None}
+
+        row = rows[0]
+        already_opted_in = int(row["opted_in"] or 0) == 1
+        if already_opted_in and row["opt_in_confirmed_at"]:
+            confirmed_at = row["opt_in_confirmed_at"]
+        else:
+            confirmed_at = now_utc
+
+        connection.execute(
+            """
+            UPDATE suppliers
+            SET opted_in = 1, opt_in_confirmed_at = ?
+            WHERE id = ?
+            """,
+            (confirmed_at, row["id"]),
+        )
+        connection.commit()
+        updated = dict(
+            connection.execute(
+                "SELECT * FROM suppliers WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+        )
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+    audit = _log_consent_audit_event(
+        "SUPPLIER_OPTIN_ACCEPTED",
+        updated["id"],
+        parsed_chat_id,
+        direction="in",
+    )
+    return {
+        "accepted": True,
+        "already_opted_in": already_opted_in,
+        "supplier": updated,
+        "audit": audit,
+    }
+
+
+def record_supplier_opt_out(chat_id):
+    """Record explicit STOP opt-out from a uniquely linked non-owner supplier, preserving history."""
+
+    supplier, reason = get_unique_supplier_by_telegram_id(chat_id)
+    if supplier is None:
+        logging.info(
+            "Ignored STOP message from %s (reason=%s).",
+            mask_telegram_id(chat_id),
+            reason,
+        )
+        return {"accepted": False, "reason": reason, "supplier": None}
+
+    parsed_chat_id = int(supplier["telegram_chat_id"])
+
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute(
+            "SELECT * FROM suppliers WHERE telegram_chat_id = ? ORDER BY id",
+            (parsed_chat_id,),
+        ).fetchall()
+        if len(rows) != 1:
+            connection.rollback()
+            ambiguous_reason = "ambiguous_link" if len(rows) > 1 else "unlinked_account"
+            logging.info(
+                "Ignored STOP message from %s (reason=%s).",
+                mask_telegram_id(chat_id),
+                ambiguous_reason,
+            )
+            return {"accepted": False, "reason": ambiguous_reason, "supplier": None}
+
+        row = rows[0]
+        already_opted_out = int(row["opted_in"] or 0) == 0
+        connection.execute(
+            """
+            UPDATE suppliers
+            SET opted_in = 0
+            WHERE id = ?
+            """,
+            (row["id"],),
+        )
+        connection.commit()
+        updated = dict(
+            connection.execute(
+                "SELECT * FROM suppliers WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+        )
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+    audit = _log_consent_audit_event(
+        "SUPPLIER_STOP_ACCEPTED",
+        updated["id"],
+        parsed_chat_id,
+        direction="in",
+    )
+    return {
+        "accepted": True,
+        "already_opted_out": already_opted_out,
+        "supplier": updated,
+        "audit": audit,
+    }
+
+
+def set_supplier_opted_out_by_owner(supplier_id, owner_telegram_id):
+    """Manually opt out a supplier on explicit owner command while preserving consent history."""
+
+    _require_owner_id(owner_telegram_id)
+    sup_id = _parse_positive_supplier_id(supplier_id)
+
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT * FROM suppliers WHERE id = ?",
+            (sup_id,),
+        ).fetchone()
+        if not row:
+            connection.rollback()
+            raise ValueError(f"Supplier #{sup_id} was not found.")
+
+        connection.execute(
+            "UPDATE suppliers SET opted_in = 0 WHERE id = ?",
+            (sup_id,),
+        )
+        connection.commit()
+        updated = dict(
+            connection.execute(
+                "SELECT * FROM suppliers WHERE id = ?",
+                (sup_id,),
+            ).fetchone()
+        )
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+    _log_consent_audit_event(
+        "OWNER_OPTOUT",
+        updated["id"],
+        updated.get("telegram_chat_id"),
+        direction="out",
+    )
+    return updated
+
+
+def set_supplier_language(supplier_id, language, owner_telegram_id):
+    """Update preferred_language ('en' or 'hi') for a supplier on explicit owner command."""
+
+    _require_owner_id(owner_telegram_id)
+    sup_id = _parse_positive_supplier_id(supplier_id)
+
+    normalized_lang = str(language or "").strip().lower()
+    if normalized_lang not in ALLOWED_SUPPLIER_LANGUAGES:
+        raise ValueError("Invalid language. Allowed values: 'en' or 'hi'.")
+
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT * FROM suppliers WHERE id = ?",
+            (sup_id,),
+        ).fetchone()
+        if not row:
+            connection.rollback()
+            raise ValueError(f"Supplier #{sup_id} was not found.")
+
+        connection.execute(
+            "UPDATE suppliers SET preferred_language = ? WHERE id = ?",
+            (normalized_lang, sup_id),
+        )
+        connection.commit()
+        updated = dict(
+            connection.execute(
+                "SELECT * FROM suppliers WHERE id = ?",
+                (sup_id,),
+            ).fetchone()
+        )
+        return updated
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         connection.close()
 
