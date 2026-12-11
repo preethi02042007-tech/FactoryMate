@@ -1685,61 +1685,6 @@ async def list_rfqs_command(update, context):
     await update.message.reply_text("\n".join(lines))
 
 
-async def retry_rfq_command(update, context):
-    if not await _ensure_owner(update):
-        return
-
-    if not context.args:
-        await update.message.reply_text("Provide an RFQ ID. Example: /retryrfq 1")
-        return
-
-    try:
-        rfq_id = int(context.args[0])
-        if rfq_id <= 0:
-            raise ValueError
-    except ValueError:
-        await update.message.reply_text("Invalid RFQ ID. Please provide a positive number.")
-        return
-
-    chat_id = update.effective_chat.id
-
-    async def _send_telegram(target_chat_id, text):
-        await context.bot.send_message(chat_id=target_chat_id, text=text)
-
-    try:
-        result = await retry_failed_rfq_deliveries(rfq_id, chat_id, _send_telegram)
-    except (ValueError, PermissionError) as error:
-        reply = f"COULD NOT RETRY RFQ\n\n{error}"
-        await update.message.reply_text(reply)
-        save(chat_id, "out", "text", reply)
-        return
-
-    sent = result["sent"]
-    failed = result["failed"]
-    skipped = result.get("skipped") or []
-
-    lines = [f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})", ""]
-    lines.append(f"Retried Sent: {len(sent)}")
-    for item in sent:
-        lines.append(f"- {item['supplier_name']}: SENT")
-
-    if failed:
-        lines.append("")
-        lines.append(f"Still Failed: {len(failed)}")
-        for item in failed:
-            lines.append(f"- {item['supplier_name']}: FAILED ({item['error']})")
-
-    if skipped:
-        lines.append("")
-        lines.append(f"Skipped ({len(skipped)}):")
-        for item in skipped:
-            lines.append(f"- {item['supplier_name']}: {item['reason']}")
-
-    reply = "\n".join(lines)
-    await update.message.reply_text(reply)
-    save(chat_id, "out", "text", reply)
-
-
 # LANDED-COST COMPARISON & PRICE MEMORY COMMANDS (OWNER ONLY)
 
 
@@ -1796,61 +1741,6 @@ async def compare_command(update, context):
 
     lines.append("Use /propose <quotation_id> to submit a quotation for owner approval.")
     await update.message.reply_text("\n".join(lines))
-
-
-async def retry_rfq_command(update, context):
-    if not await _ensure_owner(update):
-        return
-
-    if not context.args:
-        await update.message.reply_text("Provide an RFQ ID. Example: /retryrfq 1")
-        return
-
-    try:
-        rfq_id = int(context.args[0])
-        if rfq_id <= 0:
-            raise ValueError
-    except ValueError:
-        await update.message.reply_text("Invalid RFQ ID. Please provide a positive number.")
-        return
-
-    chat_id = update.effective_chat.id
-
-    async def _send_telegram(target_chat_id, text):
-        await context.bot.send_message(chat_id=target_chat_id, text=text)
-
-    try:
-        result = await retry_failed_rfq_deliveries(rfq_id, chat_id, _send_telegram)
-    except (ValueError, PermissionError) as error:
-        reply = f"COULD NOT RETRY RFQ\n\n{error}"
-        await update.message.reply_text(reply)
-        save(chat_id, "out", "text", reply)
-        return
-
-    sent = result["sent"]
-    failed = result["failed"]
-    skipped = result.get("skipped") or []
-
-    lines = [f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})", ""]
-    lines.append(f"Retried Sent: {len(sent)}")
-    for item in sent:
-        lines.append(f"- {item['supplier_name']}: SENT")
-
-    if failed:
-        lines.append("")
-        lines.append(f"Still Failed: {len(failed)}")
-        for item in failed:
-            lines.append(f"- {item['supplier_name']}: FAILED ({item['error']})")
-
-    if skipped:
-        lines.append("")
-        lines.append(f"Skipped ({len(skipped)}):")
-        for item in skipped:
-            lines.append(f"- {item['supplier_name']}: {item['reason']}")
-
-    reply = "\n".join(lines)
-    await update.message.reply_text(reply)
-    save(chat_id, "out", "text", reply)
 
 
 async def price_history_command(update, context):

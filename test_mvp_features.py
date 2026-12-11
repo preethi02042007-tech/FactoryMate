@@ -302,6 +302,78 @@ def test_rfq_concurrent_retry_prevents_duplicate_delivery(isolated_db):
     assert rfq_service.get_rfq_by_id(rfq["id"])["status"] == "SENT"
 
 
+def test_retry_rfq_single_definition_and_command_dispatch(isolated_db, monkeypatch):
+    import ast
+    from pathlib import Path
+
+    bot_src = (Path(__file__).resolve().parent / "bot.py").read_text(encoding="utf-8")
+    tree = ast.parse(bot_src)
+    retry_defs = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "retry_rfq_command"
+    ]
+    assert len(retry_defs) == 1
+
+    handler_map = dict(bot._get_command_handlers())
+    assert handler_map["retryrfq"] is bot.retry_rfq_command
+
+    owner_id = 700035
+    monkeypatch.setenv("FACTORYMATE_OWNER_TELEGRAM_ID", str(owner_id))
+
+    s1 = supplier_service.register_supplier("Sup1", "Alpha Steels", "+919833333345")
+    supplier_service.link_telegram_account(s1, 700036)
+
+    async def fail_send(chat_id, text):
+        raise RuntimeError("Transient outage")
+
+    # 1. Direct command handler dispatch via _get_command_handlers()["retryrfq"]
+    rfq1 = rfq_service.create_rfq_draft(
+        owner_telegram_id=owner_id,
+        material="Mild Steel Sheet",
+        quantity="100 kg",
+        specifications="2mm",
+        required_by_date="2026-12-25",
+    )
+    assert asyncio.run(rfq_service.send_rfq(rfq1["id"], owner_id, fail_send))["status"] == "FAILED"
+
+    upd1 = _make_update(owner_id, text=f"/retryrfq {rfq1['id']}")
+    ctx1 = _make_context(args=[str(rfq1["id"])])
+    asyncio.run(handler_map["retryrfq"](upd1, ctx1))
+
+    assert ctx1.bot.send_message.await_count == 1
+    assert ctx1.bot.send_message.await_args.kwargs["chat_id"] == 700036
+    assert f"RFQ #{rfq1['id']} RETRY RESULT (Status: SENT)" in upd1.message.reply_text.call_args[0][0]
+    assert rfq_service.get_rfq_by_id(rfq1["id"])["status"] == "SENT"
+
+    # 2. Fallback slash command dispatcher via bot.on_text (leading space)
+    rfq2 = rfq_service.create_rfq_draft(
+        owner_telegram_id=owner_id,
+        material="Copper",
+        quantity="50 kg",
+        specifications="Standard",
+        required_by_date="2026-12-26",
+    )
+    assert asyncio.run(rfq_service.send_rfq(rfq2["id"], owner_id, fail_send))["status"] == "FAILED"
+
+    upd2 = _make_update(owner_id, text=f"  /retryrfq {rfq2['id']}")
+    ctx2 = _make_context()
+    asyncio.run(bot.on_text(upd2, ctx2))
+
+    assert ctx2.bot.send_message.await_count == 1
+    assert ctx2.bot.send_message.await_args.kwargs["chat_id"] == 700036
+    assert f"RFQ #{rfq2['id']} RETRY RESULT (Status: SENT)" in upd2.message.reply_text.call_args[0][0]
+    assert rfq_service.get_rfq_by_id(rfq2["id"])["status"] == "SENT"
+
+    # Non-owner fallback dispatch is also refused
+    upd_non_owner = _make_update(999888, text=f"/retryrfq {rfq2['id']}")
+    ctx_non_owner = _make_context()
+    asyncio.run(bot.on_text(upd_non_owner, ctx_non_owner))
+    assert "Unauthorized" in upd_non_owner.message.reply_text.call_args[0][0]
+    assert ctx_non_owner.bot.send_message.await_count == 0
+
+
 def test_rfq_to_quotation_linkage_rules_and_safeguards(isolated_db, monkeypatch):
     owner_id = 700040
     monkeypatch.setenv("FACTORYMATE_OWNER_TELEGRAM_ID", str(owner_id))
