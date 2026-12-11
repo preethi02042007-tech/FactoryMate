@@ -1,6 +1,7 @@
 
 import json
 import re
+import sqlite3
 
 from database import get_connection
 from quote_parser import MATERIAL_ALIASES
@@ -8,8 +9,18 @@ from quote_parser import MATERIAL_ALIASES
 
 # ============================================================
 # FACTORYMATE SHARED QUOTATION SERVICE
-# Supports Telegram and WhatsApp
+# Supports Telegram (text, voice, photo) and WhatsApp
 # ============================================================
+
+TELEGRAM_QUOTATION_CHANNELS = ("telegram", "voice", "photo")
+ALLOWED_QUOTATION_CHANNELS = TELEGRAM_QUOTATION_CHANNELS + ("whatsapp",)
+
+
+def _normalize_source_channel(source_channel):
+    normalized = (source_channel or "").strip().lower()
+    if normalized not in ALLOWED_QUOTATION_CHANNELS:
+        raise ValueError("Unsupported quotation source channel.")
+    return normalized
 
 
 def _validate_gst(gst, gst_rate=None):
@@ -246,13 +257,18 @@ def save_quotation(
     source_channel="telegram",
     sender_id=None,
     source_message_id=None,
-    rfq_id=None
+    rfq_id=None,
+    media_file_unique_id=None,
+    extraction_metadata=None,
+    confirmed_at=None,
 ):
     """
     Save a complete or incomplete supplier quotation.
 
     WhatsApp source_message_id prevents the same incoming
     Meta message from creating duplicate quotations.
+    Telegram voice/photo quotations use media_file_unique_id
+    for cross-restart deduplication once confirmed and saved.
     """
 
     if not supplier or not supplier.strip():
@@ -270,10 +286,7 @@ def save_quotation(
     quantity_kg = float(quantity_kg)
     price_per_kg = float(price_per_kg)
 
-    source_channel = (source_channel or "").strip().lower()
-
-    if source_channel not in ("telegram", "whatsapp"):
-        raise ValueError("Unsupported quotation source channel.")
+    source_channel = _normalize_source_channel(source_channel)
 
     if source_channel == "whatsapp" and not sender_id:
         raise ValueError("WhatsApp sender ID is required.")
@@ -283,6 +296,17 @@ def save_quotation(
 
         if not source_message_id:
             source_message_id = None
+
+    if media_file_unique_id is not None:
+        media_file_unique_id = str(media_file_unique_id).strip() or None
+
+    if isinstance(extraction_metadata, dict):
+        extraction_metadata = json.dumps(extraction_metadata, ensure_ascii=False)
+    elif extraction_metadata is not None:
+        extraction_metadata = str(extraction_metadata).strip() or None
+
+    if confirmed_at is not None:
+        confirmed_at = str(confirmed_at).strip() or None
 
     gst, gst_rate = _validate_gst(gst, gst_rate)
 
@@ -308,7 +332,7 @@ def save_quotation(
 
         if (
             supplier_id is None
-            and source_channel == "telegram"
+            and source_channel in TELEGRAM_QUOTATION_CHANNELS
             and telegram_chat_id is not None
         ):
 
@@ -368,55 +392,68 @@ def save_quotation(
         # The partial unique index on
         # (source_channel, source_message_id) prevents duplicates.
 
-        cursor = connection.execute(
-            """
-            INSERT INTO quotations (
-                chat_id,
-                supplier,
-                material,
-                quantity_kg,
-                price_per_kg,
-                gst,
-                gst_rate,
-                transport,
-                original_message,
-                supplier_id,
-                telegram_chat_id,
-                status,
-                missing_fields,
-                transport_status,
-                source_channel,
-                sender_id,
-                source_message_id,
-                rfq_id
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        try:
+            cursor = connection.execute(
+                """
+                INSERT INTO quotations (
+                    chat_id,
+                    supplier,
+                    material,
+                    quantity_kg,
+                    price_per_kg,
+                    gst,
+                    gst_rate,
+                    transport,
+                    original_message,
+                    supplier_id,
+                    telegram_chat_id,
+                    status,
+                    missing_fields,
+                    transport_status,
+                    source_channel,
+                    sender_id,
+                    source_message_id,
+                    rfq_id,
+                    media_file_unique_id,
+                    extraction_metadata,
+                    confirmed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
-            ON CONFLICT(source_channel, source_message_id)
-            WHERE source_message_id IS NOT NULL
-            DO NOTHING
-            """,
-            (
-                chat_id,
-                supplier.strip(),
-                material.strip(),
-                quantity_kg,
-                price_per_kg,
-                gst,
-                gst_rate,
-                transport,
-                original_message,
-                supplier_id,
-                telegram_chat_id,
-                status,
-                json.dumps(missing_fields),
-                transport_status,
-                source_channel,
-                str(sender_id) if sender_id is not None else None,
-                source_message_id,
-                rfq_id
+                ON CONFLICT(source_channel, source_message_id)
+                WHERE source_message_id IS NOT NULL
+                DO NOTHING
+                """,
+                (
+                    chat_id,
+                    supplier.strip(),
+                    material.strip(),
+                    quantity_kg,
+                    price_per_kg,
+                    gst,
+                    gst_rate,
+                    transport,
+                    original_message,
+                    supplier_id,
+                    telegram_chat_id,
+                    status,
+                    json.dumps(missing_fields),
+                    transport_status,
+                    source_channel,
+                    str(sender_id) if sender_id is not None else None,
+                    source_message_id,
+                    rfq_id,
+                    media_file_unique_id,
+                    extraction_metadata,
+                    confirmed_at,
+                )
             )
-        )
+        except sqlite3.IntegrityError as error:
+            if media_file_unique_id is not None and "media_file_unique_id" in str(error):
+                raise ValueError(
+                    "A quotation has already been saved for this media file."
+                ) from error
+            raise
 
         # RETRIEVE THE ORIGINAL OR NEW QUOTATION
 
@@ -488,10 +525,7 @@ def get_quotation_by_source_message_id(
     if not source_message_id:
         return None
 
-    source_channel = (source_channel or "").strip().lower()
-
-    if source_channel not in ("telegram", "whatsapp"):
-        raise ValueError("Unsupported quotation source channel.")
+    source_channel = _normalize_source_channel(source_channel)
 
     connection = get_connection()
 
@@ -517,6 +551,34 @@ def get_quotation_by_source_message_id(
         connection.close()
 
 
+def get_quotation_by_media_file_unique_id(supplier_id, file_unique_id):
+    """Retrieve a saved quotation matching a supplier's Telegram file_unique_id."""
+
+    if supplier_id is None or file_unique_id is None:
+        return None
+
+    normalized_file_id = str(file_unique_id).strip()
+    if not normalized_file_id:
+        return None
+
+    connection = get_connection()
+    try:
+        row = connection.execute(
+            """
+            SELECT *
+            FROM quotations
+            WHERE supplier_id = ?
+              AND media_file_unique_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (int(supplier_id), normalized_file_id),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        connection.close()
+
+
 # ============================================================
 # COMPLETE OR PARTIALLY UPDATE TELEGRAM QUOTATION
 # ============================================================
@@ -533,7 +595,7 @@ def _update_incomplete_quotation_row(
 ):
     """Shared incremental updater for incomplete Telegram or WhatsApp quotations."""
 
-    if channel not in ("telegram", "whatsapp") or owner_column not in ("telegram_chat_id", "sender_id"):
+    if channel not in ALLOWED_QUOTATION_CHANNELS or owner_column not in ("telegram_chat_id", "sender_id"):
         raise ValueError("Unsupported quotation channel.")
 
     connection = get_connection()
@@ -552,7 +614,11 @@ def _update_incomplete_quotation_row(
         if not quotation:
             raise ValueError("Quotation was not found.")
 
-        if quotation["source_channel"] != channel:
+        stored_channel = quotation["source_channel"]
+        if channel == "telegram":
+            if stored_channel not in TELEGRAM_QUOTATION_CHANNELS:
+                raise PermissionError("This is not a Telegram quotation.")
+        elif stored_channel != channel:
             raise PermissionError(
                 f"This is not a {channel.title()} quotation."
             )
@@ -636,7 +702,7 @@ def _update_incomplete_quotation_row(
                 json.dumps(missing_fields),
                 quotation_id,
                 str(owner_value) if channel == "whatsapp" else owner_value,
-                channel,
+                stored_channel,
             )
         )
 
@@ -747,7 +813,7 @@ def complete_quotation(
                 "You are not authorized to update this quotation."
             )
 
-        if quotation["source_channel"] != "telegram":
+        if quotation["source_channel"] not in TELEGRAM_QUOTATION_CHANNELS:
             raise PermissionError(
                 "This is not a Telegram quotation."
             )
@@ -778,7 +844,7 @@ def complete_quotation(
                 missing_fields = ?
             WHERE id = ?
             AND telegram_chat_id = ?
-            AND source_channel = 'telegram'
+            AND source_channel IN ('telegram', 'voice', 'photo')
             AND status = 'INCOMPLETE'
             """,
             (
@@ -1039,8 +1105,7 @@ def get_quotations_by_sender(sender_id, source_channel="whatsapp"):
     if not sender_id:
         raise ValueError("Sender ID is required.")
 
-    if source_channel not in ("telegram", "whatsapp"):
-        raise ValueError("Unsupported quotation source channel.")
+    source_channel = _normalize_source_channel(source_channel)
 
     connection = get_connection()
 

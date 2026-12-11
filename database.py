@@ -38,6 +38,17 @@ SUPPLIER_OPTIN_COLUMNS = (
     "preferred_language",
 )
 
+RFQ_DELIVERY_COLUMNS = (
+    "attempt_type",
+    "parent_delivery_id",
+)
+
+QUOTATION_MEDIA_COLUMNS = (
+    "media_file_unique_id",
+    "extraction_metadata",
+    "confirmed_at",
+)
+
 
 def backup_database_file(db_path=None, label="before_migration"):
     """Create and verify a SQLite backup copy before applying schema migrations."""
@@ -93,32 +104,73 @@ def _backup_if_migration_needed(db_path=None):
     finally:
         probe_conn.close()
 
-    if not existing_tables or "suppliers" not in existing_tables:
+    if not existing_tables:
         return None
 
     probe_conn = sqlite3.connect(target, timeout=30)
     try:
-        supplier_columns = {
-            row[1]
-            for row in probe_conn.execute("PRAGMA table_info(suppliers)").fetchall()
-        }
+        supplier_columns = (
+            {
+                row[1]
+                for row in probe_conn.execute("PRAGMA table_info(suppliers)").fetchall()
+            }
+            if "suppliers" in existing_tables
+            else set()
+        )
+        rfq_delivery_columns = (
+            {
+                row[1]
+                for row in probe_conn.execute("PRAGMA table_info(rfq_deliveries)").fetchall()
+            }
+            if "rfq_deliveries" in existing_tables
+            else set()
+        )
+        quotation_columns = (
+            {
+                row[1]
+                for row in probe_conn.execute("PRAGMA table_info(quotations)").fetchall()
+            }
+            if "quotations" in existing_tables
+            else set()
+        )
     finally:
         probe_conn.close()
 
     missing_tables = [table for table in ADDITIVE_SCHEMA_TABLES if table not in existing_tables]
-    missing_supplier_cols = [
-        col for col in SUPPLIER_OPTIN_COLUMNS if col not in supplier_columns
-    ]
+    missing_supplier_cols = (
+        [col for col in SUPPLIER_OPTIN_COLUMNS if col not in supplier_columns]
+        if "suppliers" in existing_tables
+        else []
+    )
+    missing_rfq_delivery_cols = (
+        [col for col in RFQ_DELIVERY_COLUMNS if col not in rfq_delivery_columns]
+        if "rfq_deliveries" in existing_tables
+        else []
+    )
+    missing_quotation_cols = (
+        [col for col in QUOTATION_MEDIA_COLUMNS if col not in quotation_columns]
+        if "quotations" in existing_tables
+        else []
+    )
 
-    if not missing_tables and not missing_supplier_cols:
+    if (
+        not missing_tables
+        and not missing_supplier_cols
+        and not missing_rfq_delivery_cols
+        and not missing_quotation_cols
+    ):
         return None
 
     if any(table not in existing_tables for table in QUOTING_TABLES):
         label = "before_quoting_migration"
     elif any(table not in existing_tables for table in ENQUIRY_TABLES):
         label = "before_enquiry_migration"
-    else:
+    elif missing_supplier_cols:
         label = "before_supplier_optin_migration"
+    elif missing_rfq_delivery_cols:
+        label = "before_rfq_deliveries_migration"
+    else:
+        label = "before_quotation_media_migration"
     backup_path = backup_database_file(target, label=label)
     if backup_path is None or not Path(backup_path).exists():
         raise RuntimeError(
@@ -210,7 +262,10 @@ def initialize_database():
                 transport_status TEXT,
                 source_channel TEXT NOT NULL DEFAULT 'telegram',
                 sender_id TEXT,
-                rfq_id INTEGER
+                rfq_id INTEGER,
+                media_file_unique_id TEXT,
+                extraction_metadata TEXT,
+                confirmed_at TEXT
             )
         """)
 
@@ -525,6 +580,42 @@ def initialize_database():
             CREATE INDEX IF NOT EXISTS
             idx_quotations_rfq_id
             ON quotations(rfq_id)
+        """)
+
+        # ----------------------------------------------------
+        # QUOTATION MEDIA EXTRACTION & DEDUPLICATION MIGRATIONS
+        # ----------------------------------------------------
+
+        quotation_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(quotations)"
+            ).fetchall()
+        }
+
+        if "media_file_unique_id" not in quotation_columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN media_file_unique_id TEXT
+            """)
+
+        if "extraction_metadata" not in quotation_columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN extraction_metadata TEXT
+            """)
+
+        if "confirmed_at" not in quotation_columns:
+            connection.execute("""
+                ALTER TABLE quotations
+                ADD COLUMN confirmed_at TEXT
+            """)
+
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_quotations_supplier_media_unique
+            ON quotations(supplier_id, media_file_unique_id)
+            WHERE supplier_id IS NOT NULL AND media_file_unique_id IS NOT NULL
         """)
 
         # ----------------------------------------------------
