@@ -814,6 +814,45 @@ def format_savings_telegram_report(
     return _fit_telegram_message_limit(rendered)
 
 
+def get_savings_report_data(
+    *,
+    reporting_period_days=DEFAULT_REPORTING_PERIOD_DAYS,
+    baseline_lookback_days=DEFAULT_BASELINE_LOOKBACK_DAYS,
+    as_of=None,
+    db_path=None,
+):
+    """Read-only entrypoint returning the three Decimal savings, protection, and spread summaries."""
+
+    period_days = validate_period_days(reporting_period_days, label="reporting_period_days")
+    lookback_days = validate_period_days(baseline_lookback_days, label="baseline_lookback_days")
+    ref_as_of = as_of if as_of is not None else datetime.now(timezone.utc)
+
+    proc = calculate_procurement_savings(
+        reporting_period_days=period_days,
+        baseline_lookback_days=lookback_days,
+        as_of=ref_as_of,
+        db_path=db_path,
+    )
+    prot = get_quote_protection_summary(
+        reporting_period_days=period_days,
+        as_of=ref_as_of,
+        db_path=db_path,
+    )
+    spr = get_quote_spread_summary(
+        reporting_period_days=period_days,
+        as_of=ref_as_of,
+        db_path=db_path,
+    )
+    return {
+        "reporting_period_days": period_days,
+        "baseline_lookback_days": lookback_days,
+        "as_of_utc": proc.get("as_of_utc"),
+        "procurement_savings": proc,
+        "quote_protection": prot,
+        "quote_spread": spr,
+    }
+
+
 def generate_telegram_savings_report(
     *,
     reporting_period_days=DEFAULT_REPORTING_PERIOD_DAYS,
@@ -823,29 +862,16 @@ def generate_telegram_savings_report(
 ):
     """Read-only entrypoint producing the formatted Telegram savings report text."""
 
-    period_days = validate_period_days(reporting_period_days, label="reporting_period_days")
-    lookback_days = validate_period_days(baseline_lookback_days, label="baseline_lookback_days")
-
-    proc = calculate_procurement_savings(
-        reporting_period_days=period_days,
-        baseline_lookback_days=lookback_days,
-        as_of=as_of,
-        db_path=db_path,
-    )
-    prot = get_quote_protection_summary(
-        reporting_period_days=period_days,
-        as_of=as_of,
-        db_path=db_path,
-    )
-    spr = get_quote_spread_summary(
-        reporting_period_days=period_days,
+    data = get_savings_report_data(
+        reporting_period_days=reporting_period_days,
+        baseline_lookback_days=baseline_lookback_days,
         as_of=as_of,
         db_path=db_path,
     )
     return format_savings_telegram_report(
-        proc,
-        prot,
-        spr,
-        reporting_period_days=period_days,
-        baseline_lookback_days=lookback_days,
+        data["procurement_savings"],
+        data["quote_protection"],
+        data["quote_spread"],
+        reporting_period_days=data["reporting_period_days"],
+        baseline_lookback_days=data["baseline_lookback_days"],
     )

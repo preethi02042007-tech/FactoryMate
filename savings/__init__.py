@@ -50,6 +50,7 @@ from savings.reporting import (
     generate_telegram_savings_report,
     get_quote_protection_summary,
     get_quote_spread_summary,
+    get_savings_report_data,
 )
 
 __all__ = [
@@ -97,6 +98,7 @@ __all__ = [
     "generate_telegram_savings_report",
     "get_quote_protection_summary",
     "get_quote_spread_summary",
+    "get_savings_report_data",
     "quantize_money_half_up",
     "serialize_decimal_safe",
     "validate_period_days",
