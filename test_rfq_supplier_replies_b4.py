@@ -1038,7 +1038,6 @@ def test_13_unsupported_media_mime_music_audio_document_and_handler_order(tmp_pa
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:fake-token-for-build-app")
 
     app = bot.build_application()
-    handlers = app.handlers[0]
 
     now = datetime.now(timezone.utc)
     user = User(id=610503, first_name="Sup", is_bot=False)
@@ -1085,16 +1084,18 @@ def test_13_unsupported_media_mime_music_audio_document_and_handler_order(tmp_pa
         ),
     )
 
-    def first_matching_callback(upd):
-        for h in handlers:
-            if h.check_update(upd):
-                return h.callback
-        return None
+    def matching_callbacks(upd):
+        return [
+            h.callback
+            for grp in sorted(app.handlers.keys())
+            for h in app.handlers[grp]
+            if h.check_update(upd)
+        ]
 
-    assert first_matching_callback(voice_upd) is bot.on_voice
-    assert first_matching_callback(photo_upd) is bot.on_photo
-    assert first_matching_callback(audio_upd) is bot.on_unsupported_media
-    assert first_matching_callback(doc_upd) is bot.on_unsupported_media
+    assert matching_callbacks(voice_upd) == [bot.on_voice]
+    assert matching_callbacks(photo_upd) == [bot.on_photo]
+    assert matching_callbacks(audio_upd) == [bot.on_unsupported_media]
+    assert matching_callbacks(doc_upd) == [bot.on_unsupported_media]
 
     # Verify on_unsupported_media replies clearly without calling get_file/download
     u_unsup = SimpleNamespace(
