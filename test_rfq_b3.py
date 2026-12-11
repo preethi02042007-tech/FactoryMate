@@ -188,3 +188,227 @@ def test_05_rfq_extractor_missing_spec_warning_and_pieces_unit_normalization():
     assert rfq_extractor.normalize_rate_unit("pieces") == "piece"
     assert rfq_extractor.normalize_rate_unit("100 brackets") == "piece"
     assert rfq_extractor.normalize_rate_unit("kg") == "kg"
+
+
+# ============================================================
+# 2. RFQ SERVICE TESTS (BILINGUAL, UNITS, EXCLUSIONS, RETRY)
+# ============================================================
+
+
+import asyncio
+import bot
+import database
+import quotation_service
+import rfq_service
+import supplier_service
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+OWNER_ID = 999001
+
+
+def _init_temp_db(tmp_path, monkeypatch, name="rfq_b3_test.db"):
+    db_file = tmp_path / name
+    monkeypatch.setattr(database, "DB_PATH", db_file)
+    monkeypatch.setenv("FACTORYMATE_OWNER_TELEGRAM_ID", str(OWNER_ID))
+    database.initialize_database()
+    return db_file
+
+
+def test_06_pieces_rate_wording_and_missing_specs_not_specified(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    rfq = rfq_service.create_rfq_draft(
+        owner_telegram_id=OWNER_ID,
+        material="MS Bracket",
+        quantity="100 pieces",
+        specifications=None,
+        required_by_date="2026-12-24",
+    )
+    assert rfq["specifications"] == "Not specified"
+
+    msg_en = rfq_service.format_rfq_message(rfq, language="en")
+    msg_hi = rfq_service.format_rfq_message(rfq, language="hi")
+    assert "Specifications: Not specified" in msg_en
+    assert "1. Rate per piece" in msg_en
+    assert "Rate per kg" not in msg_en
+    assert "1. प्रति piece रेट (Rate per piece)" in msg_hi
+    assert "Standard specification" not in msg_en
+
+    # Relative date rejected even at service layer
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        rfq_service.create_rfq_draft(
+            owner_telegram_id=OWNER_ID,
+            material="MS Bracket",
+            quantity="100 pieces",
+            specifications=None,
+            required_by_date="next Friday",
+        )
+
+
+def test_07_bilingual_rfq_preview_exclusion_counts_and_language_send(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s_en = supplier_service.register_supplier("Ravi", "Ravi Metals", "+919811110001", telegram_chat_id=660001)
+    supplier_service.record_supplier_opt_in(660001)
+    supplier_service.set_supplier_language(s_en, "en", OWNER_ID)
+
+    s_hi = supplier_service.register_supplier("Suresh", "Suresh Steels", "+919811110002", telegram_chat_id=660002)
+    supplier_service.record_supplier_opt_in(660002)
+    supplier_service.set_supplier_language(s_hi, "hi", OWNER_ID)
+
+    # Excluded suppliers: 1 not opted in, 1 unlinked, 1 sample
+    supplier_service.register_supplier("NotOpted", "NotOpted Co", "+919811110003", telegram_chat_id=660003)
+    supplier_service.register_supplier("NoTG", "Unlinked Co", "+919811110004")
+    s_sample = supplier_service.register_supplier("SAMPLE Sup", "SAMPLE Demo", "+919811110005", telegram_chat_id=660005)
+    supplier_service.record_supplier_opt_in(660005)
+
+    rfq = rfq_service.create_rfq_draft(
+        owner_telegram_id=OWNER_ID,
+        material="Mild Steel Sheet",
+        quantity="200 kg",
+        specifications="IS2062, 2mm",
+        required_by_date="2026-12-25",
+    )
+    summary = rfq_service.get_eligible_rfq_recipients(OWNER_ID)
+    assert len(summary["eligible"]) == 2
+    assert summary["exclusion_counts"]["not_opted_in"] == 1
+    assert summary["exclusion_counts"]["unlinked"] == 1
+    assert summary["exclusion_counts"]["sample"] == 1
+
+    preview = rfq_service.format_rfq_preview(rfq, summary)
+    assert "Message to send (EN):" in preview
+    assert "Message to send (HI):" in preview
+    assert "Ravi Metals [EN]" in preview
+    assert "Suresh Steels [HI]" in preview
+    assert "Eligible opted-in suppliers (2):" in preview
+    assert "Not opted in: 1" in preview
+    assert "Unlinked Telegram: 1" in preview
+    assert "Sample suppliers: 1" in preview
+    # No phone numbers leaked in preview
+    assert "9811110001" not in preview
+    assert "660001" not in preview
+
+    delivered = {}
+
+    async def capture_send(chat_id, text):
+        delivered[chat_id] = text
+
+    send_res = asyncio.run(rfq_service.send_rfq(rfq["id"], OWNER_ID, capture_send))
+    assert send_res["status"] == "SENT"
+    assert set(delivered.keys()) == {660001, 660002}
+    assert "REQUEST FOR QUOTATION" in delivered[660001]
+    assert "1. Rate per kg" in delivered[660001]
+    assert "कोटेशन का अनुरोध" in delivered[660002]
+    assert "प्रति kg रेट" in delivered[660002]
+
+
+def test_08_send_rfq_bounded_retry_max_3_and_permanent_failure_no_retry(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s_recover = supplier_service.register_supplier("Rec", "Recover Metals", "+919811110011", telegram_chat_id=660011)
+    supplier_service.record_supplier_opt_in(660011)
+    s_always_transient = supplier_service.register_supplier("Trans", "Transient Steels", "+919811110012", telegram_chat_id=660012)
+    supplier_service.record_supplier_opt_in(660012)
+    s_perm = supplier_service.register_supplier("Perm", "Permanent Blocked", "+919811110013", telegram_chat_id=660013)
+    supplier_service.record_supplier_opt_in(660013)
+
+    rfq = rfq_service.create_rfq_draft(OWNER_ID, "Copper", "50 kg", "99.9%", "2026-12-26")
+    attempts = {660011: 0, 660012: 0, 660013: 0}
+
+    async def flaky_send(chat_id, text):
+        attempts[chat_id] += 1
+        if chat_id == 660011 and attempts[chat_id] < 3:
+            raise rfq_service.TransientDeliveryError("503 service unavailable")
+        if chat_id == 660012:
+            raise rfq_service.TransientDeliveryError("429 rate limit")
+        if chat_id == 660013:
+            raise ValueError("Forbidden: bot was blocked by the user")
+
+    res = asyncio.run(
+        rfq_service.send_rfq(rfq["id"], OWNER_ID, flaky_send, max_attempts=3, retry_delay_seconds=0.0)
+    )
+    assert attempts[660011] == 3
+    assert attempts[660012] == 3
+    assert attempts[660013] == 1  # permanent failure not retried
+    assert res["status"] == "PARTIAL_FAILURE"
+    assert [x["supplier_id"] for x in res["sent"]] == [s_recover]
+    assert {x["supplier_id"] for x in res["failed"]} == {s_always_transient, s_perm}
+
+
+def test_09_send_rfq_timeout_after_delivery_is_ambiguous_and_never_auto_resent(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s_amb = supplier_service.register_supplier("Amb", "Ambiguous Metals", "+919811110021", telegram_chat_id=660021)
+    supplier_service.record_supplier_opt_in(660021)
+    s_ok = supplier_service.register_supplier("Ok", "OK Steels", "+919811110022", telegram_chat_id=660022)
+    supplier_service.record_supplier_opt_in(660022)
+
+    rfq = rfq_service.create_rfq_draft(OWNER_ID, "Mild Steel Sheet", "100 kg", "2mm", "2026-12-27")
+    delivered_count = {660021: 0, 660022: 0}
+
+    async def timeout_after_accept(chat_id, text):
+        delivered_count[chat_id] += 1
+        if chat_id == 660021:
+            # Simulate Telegram accepting/delivering message before read timeout occurs
+            raise TimeoutError("Timed out reading Telegram API response after delivery")
+
+    res = asyncio.run(rfq_service.send_rfq(rfq["id"], OWNER_ID, timeout_after_accept))
+    assert delivered_count[660021] == 1  # NO automatic retry on ambiguous timeout
+    assert delivered_count[660022] == 1
+    assert res["status"] == "PARTIAL_FAILURE"
+    assert len(res["ambiguous"]) == 1
+    assert res["ambiguous"][0]["supplier_id"] == s_amb
+
+    deliveries = {d["supplier_id"]: d for d in rfq_service.get_rfq_deliveries(rfq["id"])}
+    assert deliveries[s_amb]["delivery_status"] == "AMBIGUOUS"
+    assert deliveries[s_ok]["delivery_status"] == "SENT"
+
+    # /retryrfq must NOT silently resend AMBIGUOUS or SENT suppliers
+    retry_calls = []
+
+    async def spy_retry(chat_id, text):
+        retry_calls.append(chat_id)
+
+    retry_res = asyncio.run(rfq_service.retry_failed_rfq_deliveries(rfq["id"], OWNER_ID, spy_retry))
+    assert retry_calls == []
+    assert retry_res["sent"] == []
+    assert len(retry_res["skipped"]) == 1
+    assert retry_res["skipped"][0]["supplier_id"] == s_amb
+    assert "Ambiguous" in retry_res["skipped"][0]["reason"]
+    # Supplier never ends up with two SENT delivery rows
+    sent_rows = [d for d in rfq_service.get_rfq_deliveries(rfq["id"]) if d["delivery_status"] == "SENT"]
+    assert [d["supplier_id"] for d in sent_rows] == [s_ok]
+
+
+def test_10_hindi_rfq_ordinary_text_reply_links_to_rfq(tmp_path, monkeypatch):
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s_hi = supplier_service.register_supplier("Suresh", "Suresh Steels", "+919811110031", telegram_chat_id=660031)
+    supplier_service.record_supplier_opt_in(660031)
+    supplier_service.set_supplier_language(s_hi, "hi", OWNER_ID)
+
+    rfq = rfq_service.create_rfq_draft(OWNER_ID, "Mild Steel Sheet", "100 kg", "2mm", "2026-12-28")
+    sent_texts = {}
+
+    async def capture(chat_id, text):
+        sent_texts[chat_id] = text
+
+    res = asyncio.run(rfq_service.send_rfq(rfq["id"], OWNER_ID, capture))
+    assert res["status"] == "SENT"
+    assert "कोटेशन का अनुरोध" in sent_texts[660031]
+
+    # Supplier replies with an ordinary text quotation (no explicit RFQ #id)
+    msg = SimpleNamespace(chat_id=660031, text="Mild Steel Sheet, 100 kg, Rs 64/kg, GST included, transport 500", message_id=901, reply_text=AsyncMock())
+    upd = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=660031, type="private"),
+        effective_user=SimpleNamespace(id=660031, is_bot=False),
+        message=msg,
+    )
+    ctx = SimpleNamespace(args=[], user_data={}, bot=SimpleNamespace(send_message=AsyncMock()))
+    asyncio.run(bot.on_text(upd, ctx))
+
+    assert f"Linked RFQ: #{rfq['id']}" in msg.reply_text.call_args[0][0]
+    saved_quotes = quotation_service.get_all_quotations()
+    assert len(saved_quotes) == 1
+    assert saved_quotes[0]["rfq_id"] == rfq["id"]
