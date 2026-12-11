@@ -69,6 +69,7 @@ def test_rfq_recipient_filtering_excludes_owner_sample_and_unlinked(isolated_db)
 
     genuine_id = supplier_service.register_supplier("Meera", "Meera Alloys", "+919876543213")
     supplier_service.link_telegram_account(genuine_id, other_supplier_tg)
+    supplier_service.record_supplier_opt_in(other_supplier_tg)
 
     summary = rfq_service.get_eligible_rfq_recipients(owner_telegram_id=owner_id)
 
@@ -86,8 +87,10 @@ def test_rfq_preview_and_confirmed_delivery_records_success_and_failure(isolated
     owner_id = 800001
     sup1 = supplier_service.register_supplier("Supplier One", "Alpha Steels", "+919811111111")
     supplier_service.link_telegram_account(sup1, 800002)
+    supplier_service.record_supplier_opt_in(800002)
     sup2 = supplier_service.register_supplier("Supplier Two", "Beta Steels", "+919822222222")
     supplier_service.link_telegram_account(sup2, 800003)
+    supplier_service.record_supplier_opt_in(800003)
 
     rfq = rfq_service.create_rfq_draft(
         owner_telegram_id=owner_id,
@@ -155,6 +158,7 @@ def test_rfq_concurrent_confirmations_prevent_duplicate_send(isolated_db):
     owner_id = 700010
     sup_id = supplier_service.register_supplier("Meera", "Meera Alloys", "+919833333334")
     supplier_service.link_telegram_account(sup_id, 700011)
+    supplier_service.record_supplier_opt_in(700011)
 
     rfq = rfq_service.create_rfq_draft(
         owner_telegram_id=owner_id,
@@ -199,8 +203,10 @@ def test_rfq_retry_failed_only_and_never_resends_to_sent(isolated_db, monkeypatc
 
     s1 = supplier_service.register_supplier("Sup1", "Alpha Steels", "+919833333341")
     supplier_service.link_telegram_account(s1, 700021)
+    supplier_service.record_supplier_opt_in(700021)
     s2 = supplier_service.register_supplier("Sup2", "Beta Steels", "+919833333342")
     supplier_service.link_telegram_account(s2, 700022)
+    supplier_service.record_supplier_opt_in(700022)
 
     rfq = rfq_service.create_rfq_draft(
         owner_telegram_id=owner_id,
@@ -263,6 +269,7 @@ def test_rfq_concurrent_retry_prevents_duplicate_delivery(isolated_db):
     owner_id = 700030
     s1 = supplier_service.register_supplier("Sup1", "Alpha Steels", "+919833333343")
     supplier_service.link_telegram_account(s1, 700031)
+    supplier_service.record_supplier_opt_in(700031)
 
     rfq = rfq_service.create_rfq_draft(
         owner_telegram_id=owner_id,
@@ -324,6 +331,7 @@ def test_retry_rfq_single_definition_and_command_dispatch(isolated_db, monkeypat
 
     s1 = supplier_service.register_supplier("Sup1", "Alpha Steels", "+919833333345")
     supplier_service.link_telegram_account(s1, 700036)
+    supplier_service.record_supplier_opt_in(700036)
 
     async def fail_send(chat_id, text):
         raise RuntimeError("Transient outage")
@@ -380,8 +388,10 @@ def test_rfq_to_quotation_linkage_rules_and_safeguards(isolated_db, monkeypatch)
 
     s1 = supplier_service.register_supplier("Sup1", "Alpha Steels", "+919833333344")
     supplier_service.link_telegram_account(s1, 700041)
+    supplier_service.record_supplier_opt_in(700041)
     s2 = supplier_service.register_supplier("Sup2", "Beta Steels", "+919833333345")
     supplier_service.link_telegram_account(s2, 700042)
+    supplier_service.record_supplier_opt_in(700042)
     s_owner_colliding = supplier_service.register_supplier("OwnerClone", "Owner Co", "+919833333346")
     # Force-link owner ID directly for ownership validation test
     with database.get_connection() as con:
