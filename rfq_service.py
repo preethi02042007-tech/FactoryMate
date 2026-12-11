@@ -222,8 +222,50 @@ def get_rfq_by_id(rfq_id):
         connection.close()
 
 
+def _derive_rfq_status(total_sent, total_failed, total_ambiguous):
+    """Compute overall RFQ status from per-supplier latest delivery outcome counts."""
+
+    if total_sent > 0 and total_failed == 0 and total_ambiguous == 0:
+        return "SENT"
+    if total_ambiguous > 0 and total_sent == 0 and total_failed == 0:
+        return "AMBIGUOUS"
+    if total_sent > 0 or total_ambiguous > 0:
+        return "PARTIAL_FAILURE"
+    return "FAILED"
+
+
+def _get_rfq_latest_delivery_counts(connection, rfq_id):
+    """Return (sent_cnt, failed_cnt, ambiguous_cnt) over the latest delivery row per supplier."""
+
+    counts = connection.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN d.delivery_status = 'SENT' THEN 1 ELSE 0 END), 0) AS sent_cnt,
+            COALESCE(SUM(CASE WHEN d.delivery_status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_cnt,
+            COALESCE(SUM(CASE WHEN d.delivery_status = 'AMBIGUOUS' THEN 1 ELSE 0 END), 0) AS ambiguous_cnt
+        FROM rfq_deliveries d
+        INNER JOIN (
+            SELECT supplier_id, MAX(id) AS max_id
+            FROM rfq_deliveries
+            WHERE rfq_id = ?
+            GROUP BY supplier_id
+        ) latest
+            ON d.id = latest.max_id
+        WHERE d.rfq_id = ?
+        """,
+        (rfq_id, rfq_id),
+    ).fetchone()
+    if not counts:
+        return 0, 0, 0
+    return (
+        counts["sent_cnt"] or 0,
+        counts["failed_cnt"] or 0,
+        counts["ambiguous_cnt"] or 0,
+    )
+
+
 def get_recent_rfqs(limit=10):
-    """List recent RFQs with delivery counts."""
+    """List recent RFQs with delivery counts based on each supplier's latest attempt."""
 
     connection = get_connection()
     try:
@@ -231,11 +273,20 @@ def get_recent_rfqs(limit=10):
             """
             SELECT
                 r.*,
-                SUM(CASE WHEN d.delivery_status = 'SENT' THEN 1 ELSE 0 END) AS sent_count,
-                SUM(CASE WHEN d.delivery_status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
-                SUM(CASE WHEN d.delivery_status = 'AMBIGUOUS' THEN 1 ELSE 0 END) AS ambiguous_count
+                COALESCE(SUM(CASE WHEN d.delivery_status = 'SENT' THEN 1 ELSE 0 END), 0) AS sent_count,
+                COALESCE(SUM(CASE WHEN d.delivery_status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_count,
+                COALESCE(SUM(CASE WHEN d.delivery_status = 'AMBIGUOUS' THEN 1 ELSE 0 END), 0) AS ambiguous_count
             FROM rfqs r
-            LEFT JOIN rfq_deliveries d
+            LEFT JOIN (
+                SELECT d1.*
+                FROM rfq_deliveries d1
+                INNER JOIN (
+                    SELECT rfq_id, supplier_id, MAX(id) AS max_id
+                    FROM rfq_deliveries
+                    GROUP BY rfq_id, supplier_id
+                ) latest
+                    ON d1.id = latest.max_id
+            ) d
                 ON r.id = d.rfq_id
             GROUP BY r.id
             ORDER BY r.id DESC
@@ -249,13 +300,22 @@ def get_recent_rfqs(limit=10):
 
 
 def get_rfq_deliveries(rfq_id):
-    """Fetch recorded delivery attempts for an RFQ."""
+    """Fetch full delivery history for an RFQ, including manual resends."""
 
     connection = get_connection()
     try:
         rows = connection.execute(
             """
-            SELECT id, rfq_id, supplier_id, supplier_name, delivery_status, error_message, sent_at
+            SELECT
+                id,
+                rfq_id,
+                supplier_id,
+                supplier_name,
+                delivery_status,
+                error_message,
+                attempt_type,
+                parent_delivery_id,
+                sent_at
             FROM rfq_deliveries
             WHERE rfq_id = ?
             ORDER BY id
@@ -695,14 +755,11 @@ async def send_rfq(
                 })
     finally:
         if delivery_rows:
-            if sent_records and not failed_records and not ambiguous_records:
-                final_status = "SENT"
-            elif ambiguous_records and not sent_records and not failed_records:
-                final_status = "AMBIGUOUS"
-            elif sent_records or (ambiguous_records and failed_records):
-                final_status = "PARTIAL_FAILURE"
-            else:
-                final_status = "FAILED"
+            final_status = _derive_rfq_status(
+                len(sent_records),
+                len(failed_records),
+                len(ambiguous_records),
+            )
 
             connection = get_connection()
             try:
@@ -1020,30 +1077,15 @@ async def retry_failed_rfq_deliveries(
                         (status_val, err_val, chat_val, delivery_id),
                     )
 
-                counts = connection.execute(
-                    """
-                    SELECT
-                        SUM(CASE WHEN delivery_status = 'SENT' THEN 1 ELSE 0 END) AS sent_cnt,
-                        SUM(CASE WHEN delivery_status = 'FAILED' THEN 1 ELSE 0 END) AS failed_cnt,
-                        SUM(CASE WHEN delivery_status = 'AMBIGUOUS' THEN 1 ELSE 0 END) AS ambiguous_cnt
-                    FROM rfq_deliveries
-                    WHERE rfq_id = ?
-                    """,
-                    (rfq_id,),
-                ).fetchone()
-
-                total_sent = counts["sent_cnt"] or 0
-                total_failed = counts["failed_cnt"] or 0
-                total_ambiguous = counts["ambiguous_cnt"] or 0
-
-                if total_failed == 0 and total_ambiguous == 0 and total_sent > 0:
-                    final_status = "SENT"
-                elif total_ambiguous > 0 and total_sent == 0 and total_failed == 0:
-                    final_status = "AMBIGUOUS"
-                elif total_sent > 0 or total_ambiguous > 0:
-                    final_status = "PARTIAL_FAILURE"
-                else:
-                    final_status = "FAILED"
+                total_sent, total_failed, total_ambiguous = _get_rfq_latest_delivery_counts(
+                    connection,
+                    rfq_id,
+                )
+                final_status = _derive_rfq_status(
+                    total_sent,
+                    total_failed,
+                    total_ambiguous,
+                )
 
                 connection.execute(
                     """
@@ -1083,4 +1125,289 @@ async def retry_failed_rfq_deliveries(
         "failed": failed_records,
         "ambiguous": ambiguous_records,
         "skipped": skipped_records,
+    }
+
+
+def _validate_manual_resend_rows(connection, rfq_id, supplier_id):
+    """Validate that (rfq_id, supplier_id) has a single unresolved AMBIGUOUS delivery."""
+
+    rows = [
+        dict(row)
+        for row in connection.execute(
+            """
+            SELECT *
+            FROM rfq_deliveries
+            WHERE rfq_id = ? AND supplier_id = ?
+            ORDER BY id
+            """,
+            (rfq_id, supplier_id),
+        ).fetchall()
+    ]
+    if not rows:
+        raise ValueError(
+            f"Supplier #{supplier_id} has no delivery record for RFQ #{rfq_id}."
+        )
+
+    if any(row["delivery_status"] == "SENT" for row in rows):
+        raise ValueError(
+            f"Supplier #{supplier_id} already has a SENT delivery for RFQ #{rfq_id}. "
+            "SENT deliveries are never resent."
+        )
+
+    if any(row.get("attempt_type") == "MANUAL_RESEND" for row in rows):
+        raise ValueError(
+            f"A manual resend has already been attempted for RFQ #{rfq_id}, Supplier #{supplier_id}. "
+            "Only one authorized manual resend is permitted for an AMBIGUOUS delivery."
+        )
+
+    latest = rows[-1]
+    if latest["delivery_status"] == "FAILED":
+        raise ValueError(
+            f"Delivery for RFQ #{rfq_id}, Supplier #{supplier_id} has status FAILED, not AMBIGUOUS. "
+            f"Use /retryrfq {rfq_id} instead."
+        )
+    if latest["delivery_status"] != "AMBIGUOUS":
+        raise ValueError(
+            f"Only AMBIGUOUS deliveries can be manually resent "
+            f"(current status: {latest['delivery_status']})."
+        )
+
+    return latest
+
+
+def prepare_manual_resend(rfq_id, supplier_id, owner_telegram_id):
+    """Read-only validation and preview details before confirming a manual AMBIGUOUS resend."""
+
+    owner_id = _parse_valid_telegram_id(owner_telegram_id)
+    if owner_id is None:
+        raise PermissionError("Owner Telegram ID is required.")
+
+    if not isinstance(rfq_id, int) or rfq_id <= 0:
+        raise ValueError("RFQ ID must be a positive integer.")
+    if not isinstance(supplier_id, int) or supplier_id <= 0:
+        raise ValueError("Supplier ID must be a positive integer.")
+
+    rfq = get_rfq_by_id(rfq_id)
+    if not rfq:
+        raise ValueError(f"RFQ #{rfq_id} not found.")
+    if int(rfq["owner_telegram_id"]) != owner_id:
+        raise PermissionError("Only the configured factory owner can manually resend this RFQ.")
+    if rfq["status"] == "SENDING":
+        raise ValueError(f"RFQ #{rfq_id} is currently sending.")
+    if rfq["status"] in ("DRAFT", "CANCELLED"):
+        raise ValueError(
+            f"RFQ #{rfq_id} cannot be manually resent while in status {rfq['status']}."
+        )
+
+    connection = get_connection()
+    try:
+        original_delivery = _validate_manual_resend_rows(connection, rfq_id, supplier_id)
+    finally:
+        connection.close()
+
+    eligible_by_id = {
+        item["supplier_id"]: item
+        for item in get_eligible_rfq_recipients(owner_id)["eligible"]
+    }
+    eligible_info = eligible_by_id.get(supplier_id)
+    if not eligible_info:
+        raise ValueError(
+            f"Supplier #{supplier_id} is not eligible to receive RFQs "
+            "(must be registered, opted in, non-sample, non-owner, and Telegram-linked)."
+        )
+
+    return {
+        "rfq": rfq,
+        "supplier_id": supplier_id,
+        "supplier_name": eligible_info["display_name"],
+        "preferred_language": eligible_info.get("preferred_language", "en"),
+        "telegram_chat_id": eligible_info["telegram_chat_id"],
+        "original_delivery": original_delivery,
+    }
+
+
+def _claim_rfq_for_manual_resend(rfq_id, supplier_id, owner_id):
+    """Atomically claim an RFQ for a single confirmed manual resend of an AMBIGUOUS delivery."""
+
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT * FROM rfqs WHERE id = ?",
+            (rfq_id,),
+        ).fetchone()
+        if not row:
+            connection.rollback()
+            raise ValueError(f"RFQ #{rfq_id} not found.")
+
+        if int(row["owner_telegram_id"]) != owner_id:
+            connection.rollback()
+            raise PermissionError("Only the configured factory owner can manually resend this RFQ.")
+
+        previous_status = row["status"]
+        if previous_status == "SENDING":
+            connection.rollback()
+            raise ValueError(f"RFQ #{rfq_id} is already being sent or retried.")
+        if previous_status in ("DRAFT", "CANCELLED"):
+            connection.rollback()
+            raise ValueError(
+                f"RFQ #{rfq_id} cannot be manually resent while in status {previous_status}."
+            )
+
+        original_delivery = _validate_manual_resend_rows(connection, rfq_id, supplier_id)
+
+        cursor = connection.execute(
+            """
+            UPDATE rfqs
+            SET status = 'SENDING'
+            WHERE id = ? AND status = ?
+            """,
+            (rfq_id, previous_status),
+        )
+        if cursor.rowcount != 1:
+            connection.rollback()
+            raise ValueError(f"RFQ #{rfq_id} could not be claimed for manual resend.")
+
+        connection.commit()
+        claimed = connection.execute(
+            "SELECT * FROM rfqs WHERE id = ?",
+            (rfq_id,),
+        ).fetchone()
+        return dict(claimed), previous_status, original_delivery
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+async def manual_resend_rfq_delivery(
+    rfq_id,
+    supplier_id,
+    owner_telegram_id,
+    send_callable,
+    *,
+    confirmed=False,
+):
+    """Perform a single owner-confirmed manual resend for an AMBIGUOUS RFQ delivery."""
+
+    owner_id = _parse_valid_telegram_id(owner_telegram_id)
+    if owner_id is None:
+        raise PermissionError("Owner Telegram ID is required.")
+
+    if not confirmed:
+        raise ValueError(
+            "Explicit owner confirmation is required before manually resending an AMBIGUOUS delivery."
+        )
+
+    preview = prepare_manual_resend(rfq_id, supplier_id, owner_id)
+    rfq, previous_status, original_delivery = _claim_rfq_for_manual_resend(
+        rfq_id,
+        supplier_id,
+        owner_id,
+    )
+
+    chat_id = preview["telegram_chat_id"]
+    supplier_name = preview["supplier_name"]
+    lang = preview["preferred_language"]
+    rfq_text = format_rfq_message(rfq, language=lang)
+    outcome = None
+
+    try:
+        outcome = await _deliver_with_bounded_retry(
+            send_callable,
+            chat_id,
+            rfq_text,
+            max_attempts=1,
+            retry_delay_seconds=0.0,
+        )
+    finally:
+        if outcome is not None:
+            connection = get_connection()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    """
+                    INSERT INTO rfq_deliveries (
+                        rfq_id,
+                        supplier_id,
+                        supplier_name,
+                        telegram_chat_id,
+                        delivery_status,
+                        error_message,
+                        attempt_type,
+                        parent_delivery_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'MANUAL_RESEND', ?)
+                    """,
+                    (
+                        rfq_id,
+                        supplier_id,
+                        supplier_name,
+                        chat_id,
+                        outcome["outcome"],
+                        outcome["error"],
+                        original_delivery["id"],
+                    ),
+                )
+
+                total_sent, total_failed, total_ambiguous = _get_rfq_latest_delivery_counts(
+                    connection,
+                    rfq_id,
+                )
+                final_status = _derive_rfq_status(
+                    total_sent,
+                    total_failed,
+                    total_ambiguous,
+                )
+
+                connection.execute(
+                    """
+                    UPDATE rfqs
+                    SET status = ?, sent_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = 'SENDING'
+                    """,
+                    (final_status, rfq_id),
+                )
+                connection.commit()
+                updated_rfq = dict(
+                    connection.execute(
+                        "SELECT * FROM rfqs WHERE id = ?",
+                        (rfq_id,),
+                    ).fetchone()
+                )
+            finally:
+                connection.close()
+        else:
+            _restore_rfq_status(rfq_id, previous_status)
+            updated_rfq = get_rfq_by_id(rfq_id)
+            final_status = previous_status
+            total_sent = total_failed = total_ambiguous = 0
+
+    if outcome is not None and outcome["outcome"] == "SENT":
+        save_message(
+            chat_id=chat_id,
+            direction="out",
+            kind="rfq",
+            text=rfq_text,
+            channel="telegram",
+        )
+
+    return {
+        "rfq": updated_rfq,
+        "status": final_status,
+        "outcome": outcome["outcome"] if outcome else "FAILED",
+        "error": outcome["error"] if outcome else None,
+        "supplier_id": supplier_id,
+        "supplier_name": supplier_name,
+        "language": lang,
+        "original_delivery_id": original_delivery["id"],
+        "counts": {
+            "sent": total_sent,
+            "failed": total_failed,
+            "ambiguous": total_ambiguous,
+        },
     }

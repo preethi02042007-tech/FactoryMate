@@ -63,6 +63,8 @@ from rfq_service import (
     format_rfq_preview,
     send_rfq,
     retry_failed_rfq_deliveries,
+    prepare_manual_resend,
+    manual_resend_rfq_delivery,
     cancel_rfq_draft,
     get_recent_rfqs,
     get_rfq_by_id,
@@ -485,16 +487,27 @@ async def _finalize_rfq_send(update, context, rfq_id):
     ambiguous = result.get("ambiguous") or []
     excluded = result["excluded"]
 
-    lines = [f"RFQ #{rfq_id} DELIVERY RESULT (Status: {result['status']})", ""]
+    lines = [
+        f"RFQ #{rfq_id} DELIVERY RESULT (Status: {result['status']})",
+        "",
+        f"Summary: Sent: {len(sent)}, Failed: {len(failed)}, Ambiguous: {len(ambiguous)}",
+    ]
     lines.append(f"Sent: {len(sent)}")
     for item in sent:
         lines.append(f"- {item['supplier_name']}: SENT")
 
     if ambiguous:
         lines.append("")
-        lines.append(f"Ambiguous (timeout — NOT auto-resent; verify manually): {len(ambiguous)}")
+        lines.append(f"Ambiguous (timeout — NOT auto-resent): {len(ambiguous)}")
         for item in ambiguous:
-            lines.append(f"- {item['supplier_name']}: AMBIGUOUS ({item['error']})")
+            lines.append(
+                f"- {item['supplier_name']} (Supplier #{item['supplier_id']}): "
+                f"AMBIGUOUS ({item['error']})"
+            )
+        lines.append(
+            f"IMPORTANT: Please contact each ambiguous supplier first to check whether the original RFQ arrived. "
+            f"Only if they did NOT receive it, use /resendrfq {rfq_id} <supplier_id> (one manual resend permitted)."
+        )
 
     if failed:
         lines.append("")
@@ -547,6 +560,20 @@ async def on_text(update, context):
     ):
         await _process_enquiry_input(update, context, message_text)
         return
+
+    # Handle explicit confirmation/cancellation of a pending manual AMBIGUOUS resend.
+    pending_resend = context.user_data.get("pending_resend_rfq")
+    if pending_resend is not None and _is_owner_private_update(update):
+        upper_text = message_text.upper()
+        if upper_text == "CONFIRM":
+            await _execute_pending_resend_rfq(update, context)
+            return
+        if upper_text == "CANCEL":
+            context.user_data.pop("pending_resend_rfq", None)
+            reply = "Manual RFQ resend cancelled."
+            await m.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
 
     # Handle explicit confirmation/cancellation of a previewed RFQ draft.
     pending_rfq_id = context.user_data.get("pending_rfq_id")
@@ -1926,10 +1953,11 @@ async def list_rfqs_command(update, context):
     for rfq in rfqs:
         sent = rfq.get("sent_count") or 0
         failed = rfq.get("failed_count") or 0
+        ambiguous = rfq.get("ambiguous_count") or 0
         lines.append(
             f"RFQ #{rfq['id']} | {rfq['material']} | {rfq['quantity']} | "
             f"Due: {rfq['required_by_date']} | Status: {rfq['status']} "
-            f"(Sent: {sent}, Failed: {failed})"
+            f"(Sent: {sent}, Failed: {failed}, Ambiguous: {ambiguous})"
         )
     await update.message.reply_text("\n".join(lines))
 
@@ -2238,7 +2266,11 @@ async def retry_rfq_command(update, context):
     ambiguous = result.get("ambiguous") or []
     skipped = result.get("skipped") or []
 
-    lines = [f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})", ""]
+    lines = [
+        f"RFQ #{rfq_id} RETRY RESULT (Status: {result['status']})",
+        "",
+        f"Summary: Sent: {len(sent)}, Failed: {len(failed)}, Ambiguous: {len(ambiguous)}",
+    ]
     lines.append(f"Retried Sent: {len(sent)}")
     for item in sent:
         lines.append(f"- {item['supplier_name']}: SENT")
@@ -2247,7 +2279,14 @@ async def retry_rfq_command(update, context):
         lines.append("")
         lines.append(f"Ambiguous (timeout — NOT auto-resent): {len(ambiguous)}")
         for item in ambiguous:
-            lines.append(f"- {item['supplier_name']}: AMBIGUOUS ({item['error']})")
+            lines.append(
+                f"- {item['supplier_name']} (Supplier #{item['supplier_id']}): "
+                f"AMBIGUOUS ({item['error']})"
+            )
+        lines.append(
+            f"IMPORTANT: Contact the supplier first to check whether the original RFQ arrived "
+            f"before using /resendrfq {rfq_id} <supplier_id>."
+        )
 
     if failed:
         lines.append("")
@@ -2262,6 +2301,125 @@ async def retry_rfq_command(update, context):
             lines.append(f"- {item['supplier_name']}: {item['reason']}")
 
     reply = "\n".join(lines)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def _execute_pending_resend_rfq(update, context):
+    """Execute a previously prompted and owner-confirmed manual AMBIGUOUS resend."""
+
+    chat_id = update.effective_chat.id
+    pending = context.user_data.pop("pending_resend_rfq", None)
+    if not pending:
+        reply = "No pending manual RFQ resend to confirm."
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    rfq_id = pending["rfq_id"]
+    supplier_id = pending["supplier_id"]
+
+    async def _send_telegram(target_chat_id, text):
+        await context.bot.send_message(chat_id=target_chat_id, text=text)
+
+    try:
+        result = await manual_resend_rfq_delivery(
+            rfq_id,
+            supplier_id,
+            chat_id,
+            _send_telegram,
+            confirmed=True,
+        )
+    except (ValueError, PermissionError) as error:
+        reply = f"COULD NOT MANUALLY RESEND RFQ\n\n{error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    counts = result["counts"]
+    lines = [
+        f"RFQ #{rfq_id} MANUAL RESEND RESULT (RFQ Status: {result['status']})",
+        "",
+        f"Supplier: {result['supplier_name']} (Supplier #{supplier_id})",
+        f"Manual Resend Outcome: {result['outcome']}",
+        f"Counts: Sent: {counts['sent']}, Failed: {counts['failed']}, Ambiguous: {counts['ambiguous']}",
+    ]
+    if result.get("error"):
+        lines.append(f"Detail: {result['error']}")
+    if result["outcome"] != "SENT":
+        lines.append(
+            "No further automatic retry or manual resend is allowed for this delivery."
+        )
+
+    reply = "\n".join(lines)
+    await update.message.reply_text(reply)
+    save(chat_id, "out", "text", reply)
+
+
+async def resend_rfq_command(update, context):
+    if not await _ensure_owner(update):
+        return
+
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if len(args) not in (2, 3):
+        await update.message.reply_text(
+            "Usage: /resendrfq <rfq_id> <supplier_id>\n"
+            "Contact the supplier first to check whether the original RFQ arrived "
+            "before resending an AMBIGUOUS delivery."
+        )
+        return
+
+    try:
+        rfq_id = int(args[0])
+        supplier_id = int(args[1])
+        if rfq_id <= 0 or supplier_id <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            "Invalid IDs. Both RFQ ID and Supplier ID must be positive integers.\n"
+            "Example: /resendrfq 1 2"
+        )
+        return
+
+    if len(args) == 3:
+        if args[2].strip().upper() != "CONFIRM":
+            await update.message.reply_text(
+                f"Usage: /resendrfq {rfq_id} {supplier_id} (or CONFIRM after warning)."
+            )
+            return
+        pending = context.user_data.get("pending_resend_rfq")
+        if (
+            isinstance(pending, dict)
+            and pending.get("rfq_id") == rfq_id
+            and pending.get("supplier_id") == supplier_id
+        ):
+            await _execute_pending_resend_rfq(update, context)
+            return
+
+    try:
+        info = prepare_manual_resend(rfq_id, supplier_id, chat_id)
+    except (ValueError, PermissionError) as error:
+        reply = f"CANNOT PREPARE MANUAL RESEND\n\n{error}"
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    context.user_data["pending_resend_rfq"] = {
+        "rfq_id": rfq_id,
+        "supplier_id": supplier_id,
+    }
+    orig = info["original_delivery"]
+    reply = (
+        f"MANUAL RESEND CONFIRMATION (RFQ #{rfq_id}, Supplier #{supplier_id})\n\n"
+        f"Supplier: {info['supplier_name']} [{str(info['preferred_language']).upper()}]\n"
+        f"Material: {info['rfq']['material']} | Quantity: {info['rfq']['quantity']}\n"
+        f"Original delivery status: AMBIGUOUS ({orig.get('error_message') or 'timeout'})\n\n"
+        "IMPORTANT: Contact the supplier first to check whether the original RFQ arrived, "
+        "because Telegram may have delivered it before timing out.\n"
+        "Only one manual resend is permitted for an ambiguous delivery.\n\n"
+        f"Reply CONFIRM (or /resendrfq {rfq_id} {supplier_id} confirm) to send once, or CANCEL to abort."
+    )
     await update.message.reply_text(reply)
     save(chat_id, "out", "text", reply)
 
@@ -2646,7 +2804,7 @@ async def start(update, context):
         "Owner commands:\n"
         "/settings, /setmargin, /newquote, /override, /approvequote, /rejectquote, /cancelnewquote\n"
         "/enquiry, /approvequestions, /editquestions, /cancelenquiry\n"
-        "/rfq, /confirmrfq, /retryrfq <id>, /cancelrfq, /rfqs\n"
+        "/rfq, /confirmrfq, /retryrfq <id>, /resendrfq <rfq_id> <supplier_id>, /cancelrfq, /rfqs\n"
         "/registersupplier, /linksupplier, /confirmsupplier, /cancelsupplier\n"
         "/inviteoptin <id>, /optout <id>, /setlang <id> en|hi\n"
         "/compare <material>, /pricehistory [material], /savings [days]\n"
@@ -3777,6 +3935,7 @@ def _get_command_handlers():
         ("rfq", rfq_command),
         ("confirmrfq", confirm_rfq_command),
         ("retryrfq", retry_rfq_command),
+        ("resendrfq", resend_rfq_command),
         ("cancelrfq", cancel_rfq_command),
         ("rfqs", list_rfqs_command),
         ("registersupplier", register_supplier_command),

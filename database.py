@@ -269,9 +269,30 @@ def initialize_database():
                 telegram_chat_id INTEGER NOT NULL,
                 delivery_status TEXT NOT NULL,
                 error_message TEXT,
+                attempt_type TEXT NOT NULL DEFAULT 'INITIAL',
+                parent_delivery_id INTEGER,
                 sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        rfq_delivery_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(rfq_deliveries)"
+            ).fetchall()
+        }
+
+        if "attempt_type" not in rfq_delivery_columns:
+            connection.execute("""
+                ALTER TABLE rfq_deliveries
+                ADD COLUMN attempt_type TEXT NOT NULL DEFAULT 'INITIAL'
+            """)
+
+        if "parent_delivery_id" not in rfq_delivery_columns:
+            connection.execute("""
+                ALTER TABLE rfq_deliveries
+                ADD COLUMN parent_delivery_id INTEGER
+            """)
 
         # PURCHASE APPROVAL DECISIONS TABLE
 
