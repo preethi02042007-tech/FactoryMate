@@ -10,6 +10,24 @@ from supplier_service import is_sample_supplier
 # FACTORYMATE COST CALCULATION SERVICE
 
 
+_MEDIA_SOURCE_BADGES = {
+    "voice": "Voice quotation (AI-extracted, supplier-confirmed)",
+    "photo": "Photo quotation (AI-extracted, supplier-confirmed)",
+}
+
+
+def get_quotation_source_info(source_channel):
+    """Return normalized source_channel, machine_extracted flag, and owner-facing badge."""
+
+    normalized = (source_channel or "telegram").strip().lower()
+    badge = _MEDIA_SOURCE_BADGES.get(normalized)
+    return {
+        "source_channel": normalized,
+        "machine_extracted": badge is not None,
+        "source_badge": badge,
+    }
+
+
 def calculate_quotation_cost(quotation):
     """Calculate quotation cost without assuming unknown costs are zero."""
 
@@ -192,6 +210,7 @@ def get_supplier_cost_comparison(material, specifications=None):
                 "price_per_kg": quotation["price_per_kg"],
                 "gst": quotation["gst"],
                 "gst_rate": quotation["gst_rate"],
+                **get_quotation_source_info(quotation.get("source_channel")),
                 **costs
             })
 

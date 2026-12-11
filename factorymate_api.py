@@ -17,7 +17,7 @@ from quotation_service import (
     get_quotation_by_id,
     search_quotations_by_material,
 )
-from cost_service import get_supplier_cost_comparison
+from cost_service import get_quotation_source_info, get_supplier_cost_comparison
 from savings import (
     DEFAULT_BASELINE_LOOKBACK_DAYS,
     DEFAULT_REPORTING_PERIOD_DAYS,
@@ -88,6 +88,8 @@ def safe_quotation(quotation):
         else:
             supplier_verification_status = "UNVERIFIED"
 
+    source_info = get_quotation_source_info(quotation.get("source_channel"))
+
     return {
         "id": quotation.get("id"),
         "supplier": quotation.get("supplier"),
@@ -103,7 +105,9 @@ def safe_quotation(quotation):
         "missing_fields": quotation.get("missing_fields"),
         "transport_status": quotation.get("transport_status"),
         "created": quotation.get("created"),
-        "source_channel": quotation.get("source_channel"),
+        "source_channel": source_info["source_channel"],
+        "machine_extracted": source_info["machine_extracted"],
+        "source_badge": source_info["source_badge"],
     }
 
 

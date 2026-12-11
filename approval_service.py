@@ -1,6 +1,6 @@
 import os
 
-from cost_service import calculate_quotation_cost
+from cost_service import calculate_quotation_cost, get_quotation_source_info
 from database import get_connection
 from performance_service import get_supplier_performance
 from quotation_service import get_quotation_by_id
@@ -49,12 +49,16 @@ def _enrich_decision(row):
         quotation = get_quotation_by_id(quotation_id)
         if quotation:
             costs = calculate_quotation_cost(quotation)
+            source_info = get_quotation_source_info(quotation.get("source_channel"))
             decision["material"] = quotation.get("material")
             decision["supplier"] = quotation.get("supplier")
             decision["quantity_kg"] = quotation.get("quantity_kg")
             decision["price_per_kg"] = quotation.get("price_per_kg")
             decision["gst"] = quotation.get("gst")
             decision["gst_rate"] = quotation.get("gst_rate")
+            decision["source_channel"] = source_info["source_channel"]
+            decision["machine_extracted"] = source_info["machine_extracted"]
+            decision["source_badge"] = source_info["source_badge"]
             decision["gst_status"] = costs.get("gst_status")
             decision["material_cost"] = costs.get("material_cost")
             decision["gst_amount"] = costs.get("gst_amount")
@@ -91,6 +95,36 @@ def _enrich_decision(row):
             decision["rfq_required_by_date"] = rfq.get("required_by_date")
 
     return decision
+
+
+def format_approval_summary(decision):
+    """Format an owner-facing purchase proposal summary, preserving typed quotation layout."""
+
+    source_badge = decision.get("source_badge")
+    lines = [
+        f"PURCHASE DECISION QUEUED (Decision #{decision['id']})",
+        "",
+        f"Quotation ID: #{decision.get('quotation_id')}",
+        f"Supplier: {decision.get('supplier')}",
+    ]
+    if source_badge:
+        lines.append(f"Source: {source_badge}")
+    lines.extend([
+        f"Material: {decision.get('material')}",
+        f"Quantity: {decision.get('quantity_kg')} kg",
+        f"GST ({decision.get('gst')} / {decision.get('gst_status')}): ₹{decision.get('gst_amount')}",
+        f"Transport: ₹{decision.get('transport')}",
+        f"Total Cost: ₹{decision.get('estimated_total')}",
+        f"Effective Cost/kg: ₹{decision.get('effective_cost_per_kg')}/kg",
+        f"Delivery Terms: {decision.get('delivery_terms')}",
+        f"Payment Terms: {decision.get('payment_terms')}",
+        f"Supplier Reliability: {decision.get('reliability_summary')}",
+        f"Status: {decision.get('decision_status')}",
+        "",
+        f"Use /approve {decision['id']} or /reject {decision['id']} to record your decision.",
+        "Note: Approvals are internal recorded decisions only. No order or payment is placed.",
+    ])
+    return "\n".join(lines)
 
 
 def create_purchase_proposal(

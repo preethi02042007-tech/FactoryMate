@@ -533,3 +533,332 @@ def test_05_get_quotation_by_media_file_unique_id_lookup_and_unconfirmed_not_res
     assert found is not None
     assert found["id"] == saved_id
     assert found["source_channel"] == "photo"
+
+
+# ============================================================
+# B4 COMMIT 2: CROSS-SERVICE COMPATIBILITY TESTS
+# ============================================================
+
+
+def test_06_cost_comparison_parity_and_badges_for_typed_voice_and_photo(tmp_path, monkeypatch):
+    import cost_service
+
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s_typed = supplier_service.register_supplier("Typed", "Typed Metals", "+919811110401", telegram_chat_id=610401)
+    s_voice = supplier_service.register_supplier("Voice", "Voice Steels", "+919811110402", telegram_chat_id=610402)
+    s_photo = supplier_service.register_supplier("Photo", "Photo Alloys", "+919811110403", telegram_chat_id=610403)
+
+    common_msg = "Mild Steel Sheet 2mm, 100 kg, Rs 65/kg, GST Extra 18%, Transport 500, delivery in 4 days"
+    quotation_service.save_quotation(
+        supplier="Typed Metals",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=65,
+        gst="Extra",
+        gst_rate=18,
+        transport=500,
+        original_message=common_msg,
+        supplier_id=s_typed,
+        telegram_chat_id=610401,
+        source_channel="telegram",
+    )
+    quotation_service.save_quotation(
+        supplier="Voice Steels",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=65,
+        gst="Extra",
+        gst_rate=18,
+        transport=500,
+        original_message=common_msg,
+        supplier_id=s_voice,
+        telegram_chat_id=610402,
+        source_channel="voice",
+        media_file_unique_id="V_COST_001",
+        extraction_metadata={"method": "gemini"},
+        confirmed_at="2026-12-11T06:30:00+00:00",
+    )
+    quotation_service.save_quotation(
+        supplier="Photo Alloys",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=65,
+        gst="Extra",
+        gst_rate=18,
+        transport=500,
+        original_message=common_msg,
+        supplier_id=s_photo,
+        telegram_chat_id=610403,
+        source_channel="photo",
+        media_file_unique_id="P_COST_001",
+        extraction_metadata={"method": "photo_gemini"},
+        confirmed_at="2026-12-11T06:31:00+00:00",
+    )
+
+    ranked = cost_service.get_supplier_cost_comparison("Mild Steel Sheet", specifications="2mm")
+    assert len(ranked) == 3
+
+    by_channel = {item["source_channel"]: item for item in ranked}
+    assert set(by_channel.keys()) == {"telegram", "voice", "photo"}
+
+    for field in ("material_cost", "transport", "gst_amount", "estimated_total", "effective_cost_per_kg"):
+        assert by_channel["voice"][field] == by_channel["telegram"][field]
+        assert by_channel["photo"][field] == by_channel["telegram"][field]
+
+    assert by_channel["telegram"]["machine_extracted"] is False
+    assert by_channel["telegram"]["source_badge"] is None
+
+    assert by_channel["voice"]["machine_extracted"] is True
+    assert by_channel["voice"]["source_badge"] == "Voice quotation (AI-extracted, supplier-confirmed)"
+
+    assert by_channel["photo"]["machine_extracted"] is True
+    assert by_channel["photo"]["source_badge"] == "Photo quotation (AI-extracted, supplier-confirmed)"
+
+
+def test_07_approval_summaries_preserve_typed_output_and_show_media_badge(tmp_path, monkeypatch):
+    import approval_service
+
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s1 = supplier_service.register_supplier("Typed", "Typed Co", "+919811110411", telegram_chat_id=610411)
+    s2 = supplier_service.register_supplier("Voice", "Voice Co", "+919811110412", telegram_chat_id=610412)
+    s3 = supplier_service.register_supplier("Photo", "Photo Co", "+919811110413", telegram_chat_id=610413)
+
+    q_typed = quotation_service.save_quotation(
+        supplier="Typed Co",
+        material="Mild Steel Sheet",
+        quantity_kg=100,
+        price_per_kg=62,
+        gst="Extra",
+        gst_rate=18,
+        transport=900,
+        original_message="Mild Steel Sheet 100kg Rs 62 GST Extra 18% Transport 900 delivery in 3 days, 30 days credit",
+        supplier_id=s1,
+        telegram_chat_id=610411,
+        source_channel="telegram",
+    )
+    q_voice = quotation_service.save_quotation(
+        supplier="Voice Co",
+        material="Mild Steel Sheet",
+        quantity_kg=100,
+        price_per_kg=62,
+        gst="Extra",
+        gst_rate=18,
+        transport=900,
+        original_message="Mild Steel Sheet 100kg Rs 62 GST Extra 18% Transport 900 delivery in 3 days, 30 days credit",
+        supplier_id=s2,
+        telegram_chat_id=610412,
+        source_channel="voice",
+        media_file_unique_id="V_APP_001",
+    )
+    q_photo = quotation_service.save_quotation(
+        supplier="Photo Co",
+        material="Mild Steel Sheet",
+        quantity_kg=100,
+        price_per_kg=62,
+        gst="Extra",
+        gst_rate=18,
+        transport=900,
+        original_message="Mild Steel Sheet 100kg Rs 62 GST Extra 18% Transport 900 delivery in 3 days, 30 days credit",
+        supplier_id=s3,
+        telegram_chat_id=610413,
+        source_channel="photo",
+        media_file_unique_id="P_APP_001",
+    )
+
+    d_typed = approval_service.create_purchase_proposal(quotation_id=q_typed, proposed_by_chat_id=OWNER_ID)
+    d_voice = approval_service.create_purchase_proposal(quotation_id=q_voice, proposed_by_chat_id=OWNER_ID)
+    d_photo = approval_service.create_purchase_proposal(quotation_id=q_photo, proposed_by_chat_id=OWNER_ID)
+
+    assert d_typed["source_channel"] == "telegram"
+    assert d_typed["machine_extracted"] is False
+    assert d_typed["source_badge"] is None
+    assert "Source:" not in approval_service.format_approval_summary(d_typed)
+
+    assert d_voice["source_channel"] == "voice"
+    assert d_voice["machine_extracted"] is True
+    assert d_voice["source_badge"] == "Voice quotation (AI-extracted, supplier-confirmed)"
+    assert "Source: Voice quotation (AI-extracted, supplier-confirmed)" in approval_service.format_approval_summary(d_voice)
+
+    assert d_photo["source_channel"] == "photo"
+    assert d_photo["machine_extracted"] is True
+    assert d_photo["source_badge"] == "Photo quotation (AI-extracted, supplier-confirmed)"
+    assert "Source: Photo quotation (AI-extracted, supplier-confirmed)" in approval_service.format_approval_summary(d_photo)
+
+    assert d_voice["estimated_total"] == d_typed["estimated_total"] == d_photo["estimated_total"]
+
+    # Approval workflow rules remain unchanged
+    approved_voice = approval_service.record_owner_decision(d_voice["id"], OWNER_ID, "APPROVED")
+    assert approved_voice["decision_status"] == "APPROVED"
+
+
+def test_08_price_history_and_savings_eligibility_match_equivalent_typed_quotations(tmp_path, monkeypatch):
+    from decimal import Decimal
+    import price_history
+    import savings
+
+    db_file = _init_temp_db(tmp_path, monkeypatch)
+
+    s_voice = supplier_service.register_supplier("Voice", "Voice Steels", "+919811110421", telegram_chat_id=610421)
+    s_photo = supplier_service.register_supplier("Photo", "Photo Steels", "+919811110422", telegram_chat_id=610422)
+
+    quotation_service.save_quotation(
+        supplier="Voice Steels",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=62,
+        gst="Extra",
+        gst_rate=18,
+        transport=500,
+        original_message="Mild Steel Sheet 2mm 100kg Rs 62 GST Extra 18% Transport 500",
+        supplier_id=s_voice,
+        telegram_chat_id=610421,
+        source_channel="voice",
+        media_file_unique_id="V_HIST_001",
+    )
+    quotation_service.save_quotation(
+        supplier="Photo Steels",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=68,
+        gst="Extra",
+        gst_rate=18,
+        transport=500,
+        original_message="Mild Steel Sheet 2mm 100kg Rs 68 GST Extra 18% Transport 500",
+        supplier_id=s_photo,
+        telegram_chat_id=610422,
+        source_channel="photo",
+        media_file_unique_id="P_HIST_001",
+    )
+
+    hist = price_history.get_real_supplier_quotations("Mild Steel Sheet 2mm")
+    assert len(hist) == 2
+
+    # Confirmed voice & photo quotations qualify identically for quote-spread savings
+    report = savings.get_savings_report_data(db_path=db_file, reporting_period_days=30)
+    spread = report["quote_spread"]
+    assert spread["status"] == "OK"
+    assert spread["qualifying_groups_count"] == 1
+    grp = spread["groups"][0]
+    assert grp["distinct_supplier_count"] == 2
+    assert grp["min_landed_rate_per_kg_display"] == Decimal("78.16")
+    assert grp["max_landed_rate_per_kg_display"] == Decimal("85.24")
+    assert grp["spread_per_kg_display"] == Decimal("7.08")
+
+    # Compare against an isolated typed-only DB with identical figures
+    typed_db = _init_temp_db(tmp_path, monkeypatch, name="typed_parity.db")
+    st1 = supplier_service.register_supplier("T1", "Typed Steels 1", "+919811110423", telegram_chat_id=610423)
+    st2 = supplier_service.register_supplier("T2", "Typed Steels 2", "+919811110424", telegram_chat_id=610424)
+    quotation_service.save_quotation(
+        supplier="Typed Steels 1",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=62,
+        gst="Extra",
+        gst_rate=18,
+        transport=500,
+        original_message="Mild Steel Sheet 2mm 100kg Rs 62 GST Extra 18% Transport 500",
+        supplier_id=st1,
+        telegram_chat_id=610423,
+        source_channel="telegram",
+    )
+    quotation_service.save_quotation(
+        supplier="Typed Steels 2",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=68,
+        gst="Extra",
+        gst_rate=18,
+        transport=500,
+        original_message="Mild Steel Sheet 2mm 100kg Rs 68 GST Extra 18% Transport 500",
+        supplier_id=st2,
+        telegram_chat_id=610424,
+        source_channel="telegram",
+    )
+    typed_report = savings.get_savings_report_data(db_path=typed_db, reporting_period_days=30)
+    typed_grp = typed_report["quote_spread"]["groups"][0]
+    assert grp["min_landed_rate_per_kg_display"] == typed_grp["min_landed_rate_per_kg_display"]
+    assert grp["max_landed_rate_per_kg_display"] == typed_grp["max_landed_rate_per_kg_display"]
+    assert grp["spread_per_kg_display"] == typed_grp["spread_per_kg_display"]
+
+
+def test_09_readonly_api_exposes_safe_source_badge_and_omits_sensitive_media_fields(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import factorymate_api
+
+    _init_temp_db(tmp_path, monkeypatch)
+    monkeypatch.setenv("FACTORYMATE_API_KEY", "test-api-key-b4")
+
+    s_voice = supplier_service.register_supplier("Voice", "Voice Co", "+919811110431", telegram_chat_id=610431)
+    q_voice_id = quotation_service.save_quotation(
+        supplier="Voice Co",
+        material="Mild Steel Sheet 2mm",
+        quantity_kg=100,
+        price_per_kg=65,
+        gst="Included",
+        transport=0,
+        original_message="Mild Steel Sheet 2mm 100kg Rs 65 GST Included transport 0",
+        supplier_id=s_voice,
+        telegram_chat_id=610431,
+        source_channel="voice",
+        media_file_unique_id="SECRET_FILE_UNIQ_999",
+        extraction_metadata={"raw_prompt": "secret", "method": "gemini"},
+        confirmed_at="2026-12-11T06:35:00+00:00",
+    )
+
+    client = TestClient(factorymate_api.app)
+    headers = {"X-API-Key": "test-api-key-b4"}
+
+    q_res = client.get(f"/api/v1/quotations/{q_voice_id}", headers=headers)
+    assert q_res.status_code == 200
+    q_body = q_res.json()
+    assert q_body["source_channel"] == "voice"
+    assert q_body["machine_extracted"] is True
+    assert q_body["source_badge"] == "Voice quotation (AI-extracted, supplier-confirmed)"
+    for forbidden in ("extraction_metadata", "media_file_unique_id", "confirmed_at", "telegram_chat_id", "chat_id", "sender_id"):
+        assert forbidden not in q_body
+    assert "SECRET_FILE_UNIQ_999" not in q_res.text
+    assert "610431" not in q_res.text
+
+    cmp_res = client.get("/api/v1/cost-comparison?material=Mild+Steel+Sheet&specifications=2mm", headers=headers)
+    assert cmp_res.status_code == 200
+    cmp_item = cmp_res.json()["results"][0]
+    assert cmp_item["source_channel"] == "voice"
+    assert cmp_item["machine_extracted"] is True
+    assert cmp_item["source_badge"] == "Voice quotation (AI-extracted, supplier-confirmed)"
+    assert "extraction_metadata" not in cmp_item
+    assert "media_file_unique_id" not in cmp_item
+    assert "confirmed_at" not in cmp_item
+    assert "610431" not in cmp_res.text
+
+
+def test_10_followup_module_processes_voice_and_photo_quotations_unmodified(tmp_path, monkeypatch):
+    import followup
+
+    _init_temp_db(tmp_path, monkeypatch)
+
+    s_id = supplier_service.register_supplier("Photo", "Photo Steels", "+919811110441", telegram_chat_id=610441)
+    q_photo_id = quotation_service.save_quotation(
+        supplier="Photo Steels",
+        material="Mild Steel Sheet",
+        quantity_kg=100,
+        price_per_kg=66,
+        gst="Extra",
+        gst_rate=None,
+        transport=None,
+        original_message="MS Sheet 100kg Rs 66/kg, GST extra",
+        supplier_id=s_id,
+        telegram_chat_id=610441,
+        source_channel="photo",
+        media_file_unique_id="P_FOLLOW_001",
+    )
+    q_photo = quotation_service.get_quotation_by_id(q_photo_id)
+    missing = followup.identify_missing_details(q_photo)
+    assert "GST rate" in missing
+    assert "Transport charges" in missing
+    assert "Expected delivery date" in missing
+
+    draft = followup.create_followup_message(q_photo, missing)
+    assert "Photo Steels" in draft
+    assert "Mild Steel Sheet" in draft
