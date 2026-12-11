@@ -1,8 +1,11 @@
 
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 from pathlib import Path
 
@@ -18,7 +21,7 @@ from telegram.ext import (
     filters
 )
 
-from database import initialize_database
+from database import get_connection, initialize_database
 from supplier_service import (
     CONSENT_OPTIN_REPLY,
     CONSENT_STOP_ACTIVE_QUOTE_REPLY,
@@ -42,7 +45,8 @@ from quotation_service import (
     complete_quotation as complete_quotation_service,
     update_incomplete_quotation_details,
     resolve_rfq_for_quotation,
-    get_quotation_by_id
+    get_quotation_by_id,
+    get_quotation_by_media_file_unique_id,
 )
 from message_service import save_message
 from quote_parser import extract_quote
@@ -1383,11 +1387,124 @@ def display_photo_value(value):
     return str(value)
 
 
+# MEDIA SECURITY, SIZE, DURATION & RATE LIMITS
+
+MAX_VOICE_BYTES = 5 * 1024 * 1024
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+MAX_VOICE_DURATION_SECONDS = 120
+ALLOWED_VOICE_MIME_TYPES = frozenset({
+    "audio/ogg",
+    "audio/opus",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/mp4",
+    "audio/m4a",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/webm",
+})
+ALLOWED_PHOTO_MIME_TYPES = frozenset({
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+})
+ALLOWED_PHOTO_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+MEDIA_RATE_LIMIT_MAX = 5
+MEDIA_RATE_LIMIT_WINDOW_SECONDS = 600
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _is_media_rate_limited(chat_id):
+    """Enforce per-chat sliding window rate limit across all inbound media attempts."""
+
+    cutoff = (_utc_now() - timedelta(seconds=MEDIA_RATE_LIMIT_WINDOW_SECONDS)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM messages
+            WHERE chat_id = ?
+              AND direction = 'in'
+              AND kind IN ('voice', 'photo', 'voice_rejected', 'photo_rejected', 'unsupported_media')
+              AND created >= ?
+            """,
+            (chat_id, cutoff),
+        ).fetchone()
+    return (row["cnt"] if row else 0) >= MEDIA_RATE_LIMIT_MAX
+
+
+def _record_rejected_media_attempt(chat_id, media_kind, reason_text):
+    save_message(
+        chat_id=chat_id,
+        direction="in",
+        kind=media_kind,
+        text=reason_text,
+        channel="telegram",
+    )
+
+
+async def _reject_media_reply(update, reason_text, *, record_kind=None, record_detail=None):
+    m = update.message
+    if record_kind:
+        _record_rejected_media_attempt(m.chat_id, record_kind, record_detail or reason_text)
+    await m.reply_text(reason_text)
+    save(m.chat_id, "out", "text", reason_text)
+
+
 # HANDLE VOICE MESSAGES
 
 async def on_voice(update, context):
 
     m = update.message
+    voice = getattr(m, "voice", None)
+    if voice is None:
+        await _reject_media_reply(
+            update,
+            "Unsupported media type. Please send a Telegram voice note or text message.",
+            record_kind="unsupported_media",
+        )
+        return
+
+    if _is_media_rate_limited(m.chat_id):
+        await _reject_media_reply(
+            update,
+            "Rate limit reached: maximum 5 media attempts per 10 minutes. Please wait before sending more media.",
+        )
+        return
+
+    mime_type = getattr(voice, "mime_type", None)
+    if mime_type is not None and str(mime_type).strip().lower() not in ALLOWED_VOICE_MIME_TYPES:
+        await _reject_media_reply(
+            update,
+            "Unsupported voice format. Supported formats: OGG/OPUS, MP3, M4A, WAV, or WEBM.",
+            record_kind="voice_rejected",
+        )
+        return
+
+    duration = getattr(voice, "duration", None)
+    if duration is not None and (float(duration) < 0 or float(duration) > MAX_VOICE_DURATION_SECONDS):
+        await _reject_media_reply(
+            update,
+            f"Voice note exceeds the maximum duration of {MAX_VOICE_DURATION_SECONDS} seconds.",
+            record_kind="voice_rejected",
+        )
+        return
+
+    file_size = getattr(voice, "file_size", None)
+    if file_size is not None and int(file_size) > MAX_VOICE_BYTES:
+        await _reject_media_reply(
+            update,
+            "Voice note exceeds the 5 MB maximum file size limit.",
+            record_kind="voice_rejected",
+        )
+        return
+
     os.makedirs("media", exist_ok=True)
 
     audio_path = f"media/{m.message_id}.ogg"
@@ -1396,7 +1513,7 @@ async def on_voice(update, context):
         f"media/{m.message_id}_transcription.txt"
     )
 
-    telegram_file = await m.voice.get_file()
+    telegram_file = await voice.get_file()
 
     await telegram_file.download_to_drive(audio_path)
 
@@ -1407,6 +1524,17 @@ async def on_voice(update, context):
         None,
         audio_path
     )
+
+    if os.path.isfile(audio_path) and os.path.getsize(audio_path) > MAX_VOICE_BYTES:
+        try:
+            os.remove(audio_path)
+        except OSError:
+            pass
+        await _reject_media_reply(
+            update,
+            "Voice note exceeds the 5 MB maximum file size limit.",
+        )
+        return
 
     try:
 
@@ -1504,9 +1632,53 @@ async def on_voice(update, context):
 async def on_photo(update, context):
 
     m = update.message
+    photos = getattr(m, "photo", None)
+    if not photos:
+        await _reject_media_reply(
+            update,
+            "Unsupported media type. Please send a clear photo (JPEG, PNG, or WEBP).",
+            record_kind="unsupported_media",
+        )
+        return
+
+    if _is_media_rate_limited(m.chat_id):
+        await _reject_media_reply(
+            update,
+            "Rate limit reached: maximum 5 media attempts per 10 minutes. Please wait before sending more media.",
+        )
+        return
+
+    photo_obj = photos[-1]
+    mime_type = getattr(photo_obj, "mime_type", None)
+    if mime_type is not None and str(mime_type).strip().lower() not in ALLOWED_PHOTO_MIME_TYPES:
+        await _reject_media_reply(
+            update,
+            "Unsupported image type. Please send JPEG, PNG, or WEBP.",
+            record_kind="photo_rejected",
+        )
+        return
+
+    file_name = getattr(photo_obj, "file_name", None)
+    if file_name and Path(str(file_name)).suffix.lower() not in ALLOWED_PHOTO_EXTENSIONS:
+        await _reject_media_reply(
+            update,
+            "Unsupported image file extension. Please send JPG, PNG, or WEBP.",
+            record_kind="photo_rejected",
+        )
+        return
+
+    file_size = getattr(photo_obj, "file_size", None)
+    if file_size is not None and int(file_size) > MAX_PHOTO_BYTES:
+        await _reject_media_reply(
+            update,
+            "Photo exceeds the 5 MB maximum file size limit.",
+            record_kind="photo_rejected",
+        )
+        return
+
     os.makedirs("media", exist_ok=True)
 
-    telegram_file = await m.photo[-1].get_file()
+    telegram_file = await photo_obj.get_file()
 
     path = f"media/{m.message_id}.jpg"
 
@@ -1519,6 +1691,17 @@ async def on_photo(update, context):
         None,
         path
     )
+
+    if os.path.isfile(path) and os.path.getsize(path) > MAX_PHOTO_BYTES:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        await _reject_media_reply(
+            update,
+            "Photo exceeds the 5 MB maximum file size limit.",
+        )
+        return
 
     try:
 
@@ -1617,6 +1800,25 @@ async def on_photo(update, context):
         "out",
         "text",
         reply
+    )
+
+
+async def on_unsupported_media(update, context):
+    """Reject non-voice audio files, documents, videos, stickers, and animations without downloading."""
+
+    m = update.message
+    if _is_media_rate_limited(m.chat_id):
+        await _reject_media_reply(
+            update,
+            "Rate limit reached: maximum 5 media attempts per 10 minutes. Please wait before sending more media.",
+        )
+        return
+
+    await _reject_media_reply(
+        update,
+        "Unsupported media type. Please send a Telegram voice note (max 120 seconds, 5 MB), "
+        "a rate-slip photo (JPEG, PNG, or WEBP, max 5 MB), or a text message.",
+        record_kind="unsupported_media",
     )
 
 
@@ -4027,6 +4229,17 @@ def build_application():
         MessageHandler(
             filters.PHOTO,
             on_photo
+        )
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.AUDIO
+            | filters.VIDEO
+            | filters.ANIMATION
+            | filters.Document.ALL
+            | filters.Sticker.ALL
+            | filters.VIDEO_NOTE,
+            on_unsupported_media,
         )
     )
 

@@ -862,3 +862,303 @@ def test_10_followup_module_processes_voice_and_photo_quotations_unmodified(tmp_
     draft = followup.create_followup_message(q_photo, missing)
     assert "Photo Steels" in draft
     assert "Mild Steel Sheet" in draft
+
+
+# ============================================================
+# B4 COMMIT A: MEDIA LIMITS, UNSUPPORTED MEDIA & RATE LIMITS
+# ============================================================
+
+
+def _make_voice_update(
+    chat_id,
+    *,
+    message_id=701,
+    payload_bytes=b"valid-ogg",
+    file_size=None,
+    duration=None,
+    mime_type=None,
+    file_unique_id=None,
+    user_id=None,
+    chat_type="private",
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    resolved_user_id = chat_id if user_id is None else user_id
+
+    async def fake_download(target_path):
+        Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(target_path).write_bytes(payload_bytes)
+
+    tg_file = SimpleNamespace(download_to_drive=AsyncMock(side_effect=fake_download))
+    voice_kwargs = {"get_file": AsyncMock(return_value=tg_file)}
+    if file_size is not None:
+        voice_kwargs["file_size"] = file_size
+    if duration is not None:
+        voice_kwargs["duration"] = duration
+    if mime_type is not None:
+        voice_kwargs["mime_type"] = mime_type
+    if file_unique_id is not None:
+        voice_kwargs["file_unique_id"] = file_unique_id
+
+    voice = SimpleNamespace(**voice_kwargs)
+    message = SimpleNamespace(
+        chat_id=chat_id,
+        message_id=message_id,
+        voice=voice,
+        reply_text=AsyncMock(),
+    )
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=resolved_user_id, is_bot=False),
+        message=message,
+    )
+
+
+def _make_photo_update(
+    chat_id,
+    *,
+    message_id=801,
+    payload_bytes=b"valid-jpeg",
+    file_size=None,
+    mime_type=None,
+    file_name=None,
+    file_unique_id=None,
+    caption=None,
+    user_id=None,
+    chat_type="private",
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    resolved_user_id = chat_id if user_id is None else user_id
+
+    async def fake_download(target_path):
+        Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(target_path).write_bytes(payload_bytes)
+
+    tg_file = SimpleNamespace(download_to_drive=AsyncMock(side_effect=fake_download))
+    photo_kwargs = {"get_file": AsyncMock(return_value=tg_file)}
+    if file_size is not None:
+        photo_kwargs["file_size"] = file_size
+    if mime_type is not None:
+        photo_kwargs["mime_type"] = mime_type
+    if file_name is not None:
+        photo_kwargs["file_name"] = file_name
+    if file_unique_id is not None:
+        photo_kwargs["file_unique_id"] = file_unique_id
+
+    photo_size = SimpleNamespace(**photo_kwargs)
+    message = SimpleNamespace(
+        chat_id=chat_id,
+        message_id=message_id,
+        photo=[photo_size],
+        caption=caption,
+        reply_text=AsyncMock(),
+    )
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=resolved_user_id, is_bot=False),
+        message=message,
+    )
+
+
+def _make_bot_context():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    return SimpleNamespace(args=[], user_data={}, bot=SimpleNamespace(send_message=AsyncMock()))
+
+
+def test_11_oversized_voice_and_photo_rejected_before_and_after_download(tmp_path, monkeypatch):
+    import bot
+
+    _init_temp_db(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    gemini_calls = 0
+
+    def spy_gemini(*_a, **_kw):
+        nonlocal gemini_calls
+        gemini_calls += 1
+        raise AssertionError("Gemini must not be called for oversized media")
+
+    monkeypatch.setattr(bot, "transcribe_voice_gemini", spy_gemini)
+    monkeypatch.setattr(bot, "extract_photo_with_gemini", spy_gemini)
+
+    # Pre-download rejection for oversized voice (file_size > 5MB)
+    u_v_pre = _make_voice_update(610501, message_id=701, file_size=bot.MAX_VOICE_BYTES + 1)
+    asyncio.run(bot.on_voice(u_v_pre, _make_bot_context()))
+    assert u_v_pre.message.voice.get_file.await_count == 0
+    assert "5 MB" in u_v_pre.message.reply_text.call_args[0][0]
+
+    # Pre-download rejection for oversized photo (file_size > 5MB)
+    u_p_pre = _make_photo_update(610501, message_id=801, file_size=bot.MAX_PHOTO_BYTES + 1)
+    asyncio.run(bot.on_photo(u_p_pre, _make_bot_context()))
+    assert u_p_pre.message.photo[-1].get_file.await_count == 0
+    assert "5 MB" in u_p_pre.message.reply_text.call_args[0][0]
+
+    # Post-download byte check when legacy mock omits file_size
+    oversized_bytes = b"x" * (bot.MAX_PHOTO_BYTES + 10)
+    u_v_post = _make_voice_update(610501, message_id=702, payload_bytes=oversized_bytes)
+    asyncio.run(bot.on_voice(u_v_post, _make_bot_context()))
+    assert "5 MB" in u_v_post.message.reply_text.call_args[0][0]
+    assert not (tmp_path / "media" / "702.ogg").exists()
+
+    u_p_post = _make_photo_update(610501, message_id=802, payload_bytes=oversized_bytes)
+    asyncio.run(bot.on_photo(u_p_post, _make_bot_context()))
+    assert "5 MB" in u_p_post.message.reply_text.call_args[0][0]
+    assert not (tmp_path / "media" / "802.jpg").exists()
+    assert gemini_calls == 0
+
+
+def test_12_voice_duration_limit_enforced_before_download(tmp_path, monkeypatch):
+    import bot
+
+    _init_temp_db(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    u_long = _make_voice_update(610502, message_id=703, duration=121, file_size=1024)
+    asyncio.run(bot.on_voice(u_long, _make_bot_context()))
+    assert u_long.message.voice.get_file.await_count == 0
+    assert "120 seconds" in u_long.message.reply_text.call_args[0][0]
+
+
+def test_13_unsupported_media_mime_music_audio_document_and_handler_order(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from telegram import Audio, Chat, Document, Message, PhotoSize, Update, User, Voice
+    import bot
+
+    _init_temp_db(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:fake-token-for-build-app")
+
+    app = bot.build_application()
+    handlers = app.handlers[0]
+
+    now = datetime.now(timezone.utc)
+    user = User(id=610503, first_name="Sup", is_bot=False)
+    chat = Chat(id=610503, type="private")
+
+    voice_upd = Update(
+        update_id=1,
+        message=Message(
+            message_id=11,
+            date=now,
+            chat=chat,
+            from_user=user,
+            voice=Voice(file_id="v1", file_unique_id="vu1", duration=5),
+        ),
+    )
+    photo_upd = Update(
+        update_id=2,
+        message=Message(
+            message_id=12,
+            date=now,
+            chat=chat,
+            from_user=user,
+            photo=[PhotoSize(file_id="p1", file_unique_id="pu1", width=100, height=100)],
+        ),
+    )
+    audio_upd = Update(
+        update_id=3,
+        message=Message(
+            message_id=13,
+            date=now,
+            chat=chat,
+            from_user=user,
+            audio=Audio(file_id="a1", file_unique_id="au1", duration=180),
+        ),
+    )
+    doc_upd = Update(
+        update_id=4,
+        message=Message(
+            message_id=14,
+            date=now,
+            chat=chat,
+            from_user=user,
+            document=Document(file_id="d1", file_unique_id="du1", file_name="rate.pdf", mime_type="application/pdf"),
+        ),
+    )
+
+    def first_matching_callback(upd):
+        for h in handlers:
+            if h.check_update(upd):
+                return h.callback
+        return None
+
+    assert first_matching_callback(voice_upd) is bot.on_voice
+    assert first_matching_callback(photo_upd) is bot.on_photo
+    assert first_matching_callback(audio_upd) is bot.on_unsupported_media
+    assert first_matching_callback(doc_upd) is bot.on_unsupported_media
+
+    # Verify on_unsupported_media replies clearly without calling get_file/download
+    u_unsup = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=610503, type="private"),
+        effective_user=SimpleNamespace(id=610503, is_bot=False),
+        message=SimpleNamespace(chat_id=610503, message_id=15, reply_text=AsyncMock()),
+    )
+    asyncio.run(bot.on_unsupported_media(u_unsup, _make_bot_context()))
+    assert "Unsupported media type" in u_unsup.message.reply_text.call_args[0][0]
+
+    # Disallowed MIME on voice/photo rejected pre-download
+    u_bad_voice_mime = _make_voice_update(610504, message_id=704, mime_type="video/mp4")
+    asyncio.run(bot.on_voice(u_bad_voice_mime, _make_bot_context()))
+    assert u_bad_voice_mime.message.voice.get_file.await_count == 0
+    assert "Unsupported voice format" in u_bad_voice_mime.message.reply_text.call_args[0][0]
+
+    u_bad_photo_mime = _make_photo_update(610504, message_id=804, mime_type="application/pdf")
+    asyncio.run(bot.on_photo(u_bad_photo_mime, _make_bot_context()))
+    assert u_bad_photo_mime.message.photo[-1].get_file.await_count == 0
+    assert "Unsupported image type" in u_bad_photo_mime.message.reply_text.call_args[0][0]
+
+
+def test_14_rate_limit_applies_to_all_chats_including_unregistered_before_download(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    import bot
+
+    _init_temp_db(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    base_now = datetime.now(timezone.utc)
+    monkeypatch.setattr(bot, "_utc_now", lambda: base_now)
+
+    fake_client = SimpleNamespace(
+        files=SimpleNamespace(upload=lambda file: "audio-ref"),
+        models=SimpleNamespace(
+            generate_content=lambda model, contents: SimpleNamespace(
+                text="Mild steel sheet 100 kg Rs 65 per kg"
+            )
+        ),
+    )
+    monkeypatch.setattr(bot, "get_gemini_client", lambda: fake_client)
+
+    unregistered_chat = 610599
+    # 5 attempts (mix of valid + duration-rejected) count as 5 attempts
+    for i in range(4):
+        u = _make_voice_update(unregistered_chat, message_id=900 + i)
+        asyncio.run(bot.on_voice(u, _make_bot_context()))
+        assert "PLEASE VERIFY THIS TEXT" in u.message.reply_text.call_args[0][0]
+
+    u_5th_rejected = _make_voice_update(unregistered_chat, message_id=904, duration=150)
+    asyncio.run(bot.on_voice(u_5th_rejected, _make_bot_context()))
+    assert "120 seconds" in u_5th_rejected.message.reply_text.call_args[0][0]
+
+    # 6th attempt within 10 minutes is blocked BEFORE get_file / download
+    u_6th = _make_voice_update(unregistered_chat, message_id=905)
+    asyncio.run(bot.on_voice(u_6th, _make_bot_context()))
+    assert u_6th.message.voice.get_file.await_count == 0
+    assert "Rate limit reached" in u_6th.message.reply_text.call_args[0][0]
+    assert quotation_service.get_all_quotations() == []
+
+    # After 10+ minutes window passes, chat is allowed again
+    monkeypatch.setattr(bot, "_utc_now", lambda: base_now + timedelta(minutes=11))
+    u_after = _make_voice_update(unregistered_chat, message_id=906)
+    asyncio.run(bot.on_voice(u_after, _make_bot_context()))
+    assert u_after.message.voice.get_file.await_count == 1
+    assert "PLEASE VERIFY THIS TEXT" in u_after.message.reply_text.call_args[0][0]
