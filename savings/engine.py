@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 
 from quote_parser import (
-    extract_material_spec_tokens,
+    extract_supplier_spec_tokens,
     has_non_kg_unit_mismatch,
     normalize_material_key,
 )
@@ -250,11 +250,9 @@ def calculate_quotation_landed_cost_decimal(record):
     if not normalized_material:
         return False, REASON_UNMATCHED_MATERIAL_OR_SPECS, "Material name is missing or cannot be normalized."
 
-    spec_tokens = (
-        extract_material_spec_tokens(material_raw)
-        | extract_material_spec_tokens(record.get("quotation_original_message"))
-        | extract_material_spec_tokens(record.get("quote_rfq_specifications"))
-        | extract_material_spec_tokens(record.get("decision_rfq_specifications"))
+    spec_tokens = extract_supplier_spec_tokens(
+        material_raw,
+        record.get("quotation_original_message"),
     )
     if not spec_tokens:
         return (

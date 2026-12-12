@@ -1,7 +1,9 @@
 
 from database import get_connection
 from quote_parser import (
+    evaluate_rfq_spec_compatibility,
     extract_material_spec_tokens,
+    extract_supplier_spec_tokens,
     has_non_kg_unit_mismatch,
     normalize_material_key,
 )
@@ -176,11 +178,20 @@ def get_supplier_cost_comparison(material, specifications=None):
             ):
                 continue
 
-            quote_specs = (
-                extract_material_spec_tokens(quotation.get("material"))
-                | extract_material_spec_tokens(quotation.get("original_message"))
-                | extract_material_spec_tokens(quotation.get("rfq_specifications"))
+            quote_specs = extract_supplier_spec_tokens(
+                quotation.get("material"),
+                quotation.get("original_message"),
             )
+
+            rfq_id = quotation.get("rfq_id")
+            rfq_specs_raw = quotation.get("rfq_specifications")
+            if rfq_id is not None:
+                compat_status, compat_note = evaluate_rfq_spec_compatibility(
+                    quote_specs,
+                    rfq_specs_raw,
+                )
+            else:
+                compat_status, compat_note = "NOT_APPLICABLE", None
 
             if target_spec_tokens:
                 if not target_spec_tokens.issubset(quote_specs):
@@ -206,6 +217,11 @@ def get_supplier_cost_comparison(material, specifications=None):
                 "data_classification": "REGISTERED SUPPLIER QUOTATION",
                 "material": quotation["material"],
                 "specifications": ", ".join(sorted(quote_specs)) if quote_specs else None,
+                "supplier_specifications": ", ".join(sorted(quote_specs)) if quote_specs else None,
+                "rfq_id": rfq_id,
+                "rfq_specifications": rfq_specs_raw,
+                "spec_compatibility_status": compat_status,
+                "spec_compatibility_note": compat_note,
                 "quantity_kg": quotation["quantity_kg"],
                 "price_per_kg": quotation["price_per_kg"],
                 "gst": quotation["gst"],

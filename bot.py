@@ -49,7 +49,11 @@ from quotation_service import (
     get_quotation_by_media_file_unique_id,
 )
 from message_service import save_message
-from quote_parser import extract_quote
+from quote_parser import (
+    evaluate_rfq_spec_compatibility,
+    extract_quote,
+    extract_supplier_spec_tokens,
+)
 from cost_service import get_supplier_cost_comparison
 from price_history import get_price_memory_summary, get_quotation_price_alert
 from rfq_extractor import (
@@ -77,6 +81,7 @@ from approval_service import (
     get_owner_telegram_id,
     is_owner_telegram_id,
     create_purchase_proposal,
+    get_decision_by_id,
     get_pending_decisions,
     get_recent_decisions,
     record_owner_decision,
@@ -219,6 +224,30 @@ def save_quotation(chat_id, supplier, quote, original_message):
         transport_status=quote.get("transport_status"),
         rfq_id=rfq_id,
     )
+
+
+def _format_rfq_linkage_block(saved_quotation):
+    """Format linked RFQ ID plus unverified/mismatch review warning without modifying linkage."""
+
+    if not saved_quotation or saved_quotation.get("rfq_id") is None:
+        return ""
+    rfq_id = saved_quotation["rfq_id"]
+    lines = [f"Linked RFQ: #{rfq_id}"]
+    rfq = get_rfq_by_id(rfq_id)
+    if rfq:
+        sup_tokens = extract_supplier_spec_tokens(
+            saved_quotation.get("material"),
+            saved_quotation.get("original_message"),
+        )
+        compat_status, compat_note = evaluate_rfq_spec_compatibility(
+            sup_tokens,
+            rfq.get("specifications"),
+        )
+        if compat_status == "UNVERIFIED" and compat_note:
+            if rfq.get("specifications"):
+                lines.append(f"RFQ #{rfq_id} Required Specs: {rfq['specifications']}")
+            lines.append(f"Spec Review: {compat_note}")
+    return "\n".join(lines) + "\n"
 
 
 # CHECK ALL MISSING DETAILS
@@ -564,6 +593,26 @@ async def on_text(update, context):
     ):
         await _process_enquiry_input(update, context, message_text)
         return
+
+    # Handle explicit confirmation/cancellation of a pending UNVERIFIED purchase approval.
+    pending_approve = context.user_data.get("pending_unverified_approve")
+    if isinstance(pending_approve, dict) and _is_owner_private_update(update):
+        upper_text = message_text.upper()
+        if upper_text == "CONFIRM":
+            await _confirm_pending_unverified_approve(
+                update,
+                context,
+                pending_approve,
+                pending_approve.get("decision_id"),
+            )
+            return
+        if upper_text == "CANCEL":
+            cancelled_id = pending_approve.get("decision_id")
+            context.user_data.pop("pending_unverified_approve", None)
+            reply = f"Approval cancelled. Decision #{cancelled_id} remains PENDING."
+            await m.reply_text(reply)
+            save(chat_id, "out", "text", reply)
+            return
 
     # Handle explicit confirmation/cancellation of a pending manual AMBIGUOUS resend.
     pending_resend = context.user_data.get("pending_resend_rfq")
@@ -1076,11 +1125,7 @@ async def on_text(update, context):
         )
 
     saved_quotation = get_quotation_by_id(quotation_id)
-    linked_rfq_line = (
-        f"Linked RFQ: #{saved_quotation['rfq_id']}\n"
-        if saved_quotation and saved_quotation.get("rfq_id") is not None
-        else ""
-    )
+    linked_rfq_line = _format_rfq_linkage_block(saved_quotation)
 
     if missing_fields:
 
@@ -1937,11 +1982,7 @@ async def _handle_pending_media_quote_text(update, context, message_text):
 
         context.user_data.pop("pending_media_quote", None)
         saved_quotation = get_quotation_by_id(quotation_id)
-        linked_rfq_line = (
-            f"Linked RFQ: #{saved_quotation['rfq_id']}\n"
-            if saved_quotation and saved_quotation.get("rfq_id") is not None
-            else ""
-        )
+        linked_rfq_line = _format_rfq_linkage_block(saved_quotation)
         missing_fields = get_missing_fields(fields)
         if missing_fields:
             if saved_quotation:
@@ -2871,16 +2912,38 @@ async def compare_command(update, context):
     lines = [
         f"LANDED COST COMPARISON: {raw_query}",
         "Ranked by effective cost per kg ascending (total cost tie-breaker).",
-        "",
     ]
+    has_specs = any(bool(item.get("specifications")) for item in results)
+    has_no_specs = any(not item.get("specifications") for item in results)
+    if has_specs and has_no_specs:
+        lines.append(
+            "Note: Results include quotations with and without supplier-stated specifications; verify compatibility before approving."
+        )
+    lines.append("")
 
     for rank, item in enumerate(results, start=1):
-        spec_line = f"  Specs: {item['specifications']}\n" if item.get("specifications") else ""
+        specs_val = item.get("specifications")
+        if specs_val:
+            specs_line = [f"  Specs: {specs_val}"]
+        elif item.get("spec_compatibility_status") == "UNVERIFIED" or (has_specs and has_no_specs):
+            specs_line = ["  Specs: Not specified by supplier"]
+        else:
+            specs_line = []
+
+        rfq_lines = []
+        if item.get("rfq_id") is not None and item.get("rfq_specifications"):
+            rfq_lines.append(
+                f"  RFQ #{item['rfq_id']} Required Specs: {item['rfq_specifications']}"
+            )
+        if item.get("spec_compatibility_status") == "UNVERIFIED" and item.get("spec_compatibility_note"):
+            rfq_lines.append(f"  Spec Review: {item['spec_compatibility_note']}")
+
         lines.extend([
             f"Rank {rank}: {item['supplier']} (Quote #{item['quotation_id']})",
             *( [f"  Source: {item['source_badge']}"] if item.get("source_badge") else [] ),
             f"  Quantity: {item['quantity_kg']} kg | Rate: ₹{item['price_per_kg']}/kg",
-            *( [f"  Specs: {item['specifications']}"] if item.get("specifications") else [] ),
+            *specs_line,
+            *rfq_lines,
             f"  Material Cost: ₹{item['material_cost']}",
             f"  GST ({item['gst']} / {item['gst_status']}): ₹{item['gst_amount']}",
             f"  Transport: ₹{item['transport']}",
@@ -2962,6 +3025,14 @@ async def propose_command(update, context):
         return
 
     source_line = f"Source: {decision['source_badge']}\n" if decision.get("source_badge") else ""
+    spec_review_block = ""
+    if decision.get("spec_compatibility_status") == "UNVERIFIED":
+        rfq_ref_id = decision.get("linked_rfq_id") or decision.get("rfq_id")
+        spec_review_block = (
+            f"Supplier Specs: {decision.get('supplier_specifications') or 'Not specified by supplier'}\n"
+            f"RFQ #{rfq_ref_id} Required Specs: {decision.get('rfq_specifications')}\n"
+            f"Spec Review: {decision.get('spec_compatibility_note')}\n"
+        )
     reply = (
         f"PURCHASE DECISION QUEUED (Decision #{decision['id']})\n\n"
         f"Quotation ID: #{decision['quotation_id']}\n"
@@ -2969,7 +3040,8 @@ async def propose_command(update, context):
         + source_line
         + f"Material: {decision.get('material')}\n"
         f"Quantity: {decision.get('quantity_kg')} kg\n"
-        f"GST ({decision.get('gst')} / {decision.get('gst_status')}): ₹{decision.get('gst_amount')}\n"
+        + spec_review_block
+        + f"GST ({decision.get('gst')} / {decision.get('gst_status')}): ₹{decision.get('gst_amount')}\n"
         f"Transport: ₹{decision.get('transport')}\n"
         f"Total Cost: ₹{decision.get('estimated_total')}\n"
         f"Effective Cost/kg: ₹{decision.get('effective_cost_per_kg')}/kg\n"
@@ -3001,6 +3073,14 @@ async def pending_decisions_command(update, context):
             f"  Supplier: {item.get('supplier') or 'N/A'} | Material: {item.get('material') or item.get('rfq_material') or 'N/A'}",
             *( [f"  Source: {item['source_badge']}"] if item.get("source_badge") else [] ),
             f"  Quantity: {item.get('quantity_kg')} kg | Total Cost: ₹{item.get('estimated_total')} | Effective/kg: ₹{item.get('effective_cost_per_kg')}",
+            *(
+                [
+                    f"  Supplier Specs: {item.get('supplier_specifications') or 'Not specified by supplier'} | RFQ #{item.get('linked_rfq_id') or item.get('rfq_id')} Required Specs: {item.get('rfq_specifications')}",
+                    f"  Spec Review: {item.get('spec_compatibility_note')}",
+                ]
+                if item.get("spec_compatibility_status") == "UNVERIFIED"
+                else []
+            ),
             f"  Delivery Terms: {item.get('delivery_terms', 'Not specified')} | Payment Terms: {item.get('payment_terms', 'Not specified')}",
             f"  Reliability: {item.get('reliability_summary', 'No delivery performance data recorded')}",
             f"  Commands: /approve {item['id']} | /reject {item['id']}",
@@ -3008,6 +3088,154 @@ async def pending_decisions_command(update, context):
         ])
 
     await update.message.reply_text("\n".join(lines).strip())
+
+
+UNVERIFIED_APPROVE_TTL_MINUTES = 15
+
+
+def _build_unverified_approve_snapshot(decision):
+    """Capture the decision, quotation, and linked-RFQ fields shown in the UNVERIFIED warning."""
+
+    linked_rfq_id = (
+        decision.get("linked_rfq_id")
+        if decision.get("linked_rfq_id") is not None
+        else decision.get("rfq_id")
+    )
+    return {
+        "decision_status": decision.get("decision_status"),
+        "quotation_id": decision.get("quotation_id"),
+        "supplier": decision.get("supplier"),
+        "material": decision.get("material"),
+        "estimated_total": decision.get("estimated_total"),
+        "linked_rfq_id": linked_rfq_id,
+        "supplier_specifications": decision.get("supplier_specifications"),
+        "rfq_specifications": decision.get("rfq_specifications"),
+        "spec_compatibility_status": decision.get("spec_compatibility_status"),
+        "spec_compatibility_note": decision.get("spec_compatibility_note"),
+    }
+
+
+def _stage_unverified_approve_warning(update, context, decision, notes=None, *, reason_prefix=None):
+    """Store pending UNVERIFIED approval confirmation (15-min TTL + snapshot) and build warning."""
+
+    decision_id = decision["id"]
+    snapshot = _build_unverified_approve_snapshot(decision)
+    now_utc = _utc_now()
+    context.user_data["pending_unverified_approve"] = {
+        "decision_id": decision_id,
+        "notes": notes,
+        "created_at": now_utc.isoformat(),
+        "expires_at": (now_utc + timedelta(minutes=UNVERIFIED_APPROVE_TTL_MINUTES)).isoformat(),
+        "snapshot": snapshot,
+    }
+    rfq_ref_id = snapshot["linked_rfq_id"]
+    sup_specs = snapshot["supplier_specifications"] or "Not specified by supplier"
+    rfq_specs = snapshot["rfq_specifications"] or "Not specified"
+    spec_note = snapshot["spec_compatibility_note"] or (
+        "Compatibility unverified — requires owner review."
+    )
+    header_notice = f"{reason_prefix}\n\n" if reason_prefix else ""
+    return (
+        f"{header_notice}"
+        f"SPECIFICATION REVIEW REQUIRED BEFORE APPROVAL (Decision #{decision_id})\n\n"
+        f"Quotation ID: #{snapshot['quotation_id']}\n"
+        f"Supplier: {snapshot['supplier'] or 'N/A'}\n"
+        f"Material: {snapshot['material'] or 'N/A'}\n"
+        f"Total Cost: ₹{snapshot['estimated_total']}\n"
+        f"Supplier Specs: {sup_specs}\n"
+        f"RFQ #{rfq_ref_id} Required Specs: {rfq_specs}\n"
+        f"Spec Review: {spec_note}\n\n"
+        "Warning: Supplier specifications are unverified against the linked RFQ requirements "
+        f"(confirmation expires in {UNVERIFIED_APPROVE_TTL_MINUTES} minutes).\n"
+        f"Reply CONFIRM (or /approve {decision_id} confirm) to approve anyway, "
+        f"or CANCEL (or /reject {decision_id}) to abort."
+    )
+
+
+async def _confirm_pending_unverified_approve(update, context, pending, decision_id, notes_override=None):
+    """Revalidate pending UNVERIFIED approval confirmation (expiry + live DB snapshot) before approving."""
+
+    context.user_data.pop("pending_unverified_approve", None)
+    final_notes = notes_override if notes_override is not None else pending.get("notes")
+    chat_id = update.effective_chat.id
+
+    is_expired = False
+    try:
+        expires_at = datetime.fromisoformat(pending["expires_at"])
+        if _utc_now() > expires_at:
+            is_expired = True
+    except (KeyError, TypeError, ValueError):
+        is_expired = True
+
+    latest = get_decision_by_id(decision_id)
+    if not latest:
+        reply = f"Approval failed: Decision #{decision_id} was not found."
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    if latest.get("decision_status") != "PENDING":
+        reply = f"Approval failed: Decision #{decision_id} is already finalized ({latest['decision_status']})."
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    latest_snapshot = _build_unverified_approve_snapshot(latest)
+    details_changed = latest_snapshot != pending.get("snapshot")
+
+    if is_expired or details_changed:
+        reason = (
+            f"Previous approval confirmation expired ({UNVERIFIED_APPROVE_TTL_MINUTES}-minute window)."
+            if is_expired
+            else "Quotation or linked RFQ details changed since your previous warning."
+        )
+        if latest.get("spec_compatibility_status") == "UNVERIFIED":
+            reply = _stage_unverified_approve_warning(
+                update,
+                context,
+                latest,
+                notes=final_notes,
+                reason_prefix=f"{reason} Approval was NOT recorded — please review the updated details below and confirm again.",
+            )
+        else:
+            reply = (
+                f"{reason} Compatibility status is now {latest.get('spec_compatibility_status')}. "
+                f"Approval was NOT recorded. Run /approve {decision_id} to review and decide."
+            )
+        await update.message.reply_text(reply)
+        save(chat_id, "out", "text", reply)
+        return
+
+    await _execute_approve_decision(update, context, decision_id, final_notes)
+
+
+async def _execute_approve_decision(update, context, decision_id, notes=None):
+    """Record owner APPROVED decision and reply with the standard confirmation."""
+
+    try:
+        updated = record_owner_decision(
+            decision_id=decision_id,
+            actor_telegram_id=update.effective_chat.id,
+            decision="APPROVED",
+            notes=notes,
+        )
+    except (ValueError, PermissionError) as error:
+        await update.message.reply_text(f"Approval failed: {error}")
+        return
+
+    rfq_display = updated.get("linked_rfq_id") if updated.get("linked_rfq_id") is not None else updated.get("rfq_id")
+    reply = (
+        f"PURCHASE DECISION APPROVED (Decision #{updated['id']})\n\n"
+        f"Quotation ID: {updated.get('quotation_id')}\n"
+        f"RFQ ID: {rfq_display}\n"
+        f"Supplier: {updated.get('supplier') or 'N/A'}\n"
+        f"Material: {updated.get('material') or 'N/A'}\n"
+        f"Total Cost: ₹{updated.get('estimated_total')}\n"
+        f"Decided at: {updated.get('decided_at')}\n\n"
+        "Internal decision recorded only. No order was placed and no payment was made."
+    )
+    await update.message.reply_text(reply)
+    save(update.effective_chat.id, "out", "text", reply)
 
 
 async def approve_command(update, context):
@@ -3024,31 +3252,45 @@ async def approve_command(update, context):
         await update.message.reply_text("Invalid decision ID.")
         return
 
-    notes = " ".join(context.args[1:]).strip() or None
-
-    try:
-        updated = record_owner_decision(
-            decision_id=decision_id,
-            actor_telegram_id=update.effective_chat.id,
-            decision="APPROVED",
-            notes=notes,
+    args = list(context.args)
+    pending = context.user_data.get("pending_unverified_approve")
+    is_explicit_confirm = (
+        len(args) >= 2
+        and args[1].strip().upper() == "CONFIRM"
+        and isinstance(pending, dict)
+        and pending.get("decision_id") == decision_id
+    )
+    if is_explicit_confirm:
+        notes_override = " ".join(args[2:]).strip() or None
+        await _confirm_pending_unverified_approve(
+            update,
+            context,
+            pending,
+            decision_id,
+            notes_override=notes_override,
         )
-    except (ValueError, PermissionError) as error:
-        await update.message.reply_text(f"Approval failed: {error}")
         return
 
-    reply = (
-        f"PURCHASE DECISION APPROVED (Decision #{updated['id']})\n\n"
-        f"Quotation ID: {updated.get('quotation_id')}\n"
-        f"RFQ ID: {updated.get('rfq_id')}\n"
-        f"Supplier: {updated.get('supplier') or 'N/A'}\n"
-        f"Material: {updated.get('material') or 'N/A'}\n"
-        f"Total Cost: ₹{updated.get('estimated_total')}\n"
-        f"Decided at: {updated.get('decided_at')}\n\n"
-        "Internal decision recorded only. No order was placed and no payment was made."
-    )
-    await update.message.reply_text(reply)
-    save(update.effective_chat.id, "out", "text", reply)
+    existing = get_decision_by_id(decision_id)
+    if (
+        existing
+        and existing.get("decision_status") == "PENDING"
+        and existing.get("spec_compatibility_status") == "UNVERIFIED"
+    ):
+        if len(args) >= 2 and args[1].strip().upper() == "CONFIRM":
+            notes = " ".join(args[2:]).strip() or None
+        else:
+            notes = " ".join(args[1:]).strip() or None
+        reply = _stage_unverified_approve_warning(update, context, existing, notes=notes)
+        await update.message.reply_text(reply)
+        save(update.effective_chat.id, "out", "text", reply)
+        return
+
+    notes = " ".join(args[1:]).strip() or None
+    if isinstance(pending, dict) and pending.get("decision_id") == decision_id:
+        context.user_data.pop("pending_unverified_approve", None)
+
+    await _execute_approve_decision(update, context, decision_id, notes)
 
 
 async def reject_command(update, context):
@@ -3077,6 +3319,10 @@ async def reject_command(update, context):
     except (ValueError, PermissionError) as error:
         await update.message.reply_text(f"Rejection failed: {error}")
         return
+
+    if isinstance(context.user_data.get("pending_unverified_approve"), dict):
+        if context.user_data["pending_unverified_approve"].get("decision_id") == decision_id:
+            context.user_data.pop("pending_unverified_approve", None)
 
     reply = (
         f"PURCHASE DECISION REJECTED (Decision #{updated['id']})\n\n"

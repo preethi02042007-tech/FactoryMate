@@ -4,6 +4,7 @@ from cost_service import calculate_quotation_cost, get_quotation_source_info
 from database import get_connection
 from performance_service import get_supplier_performance
 from quotation_service import get_quotation_by_id
+from quote_parser import evaluate_rfq_spec_compatibility, extract_supplier_spec_tokens
 from rfq_service import get_rfq_by_id
 from supplier_service import get_supplier_by_id, is_sample_supplier
 from supplier_terms import extract_delivery_terms, extract_payment_terms
@@ -45,13 +46,25 @@ def _enrich_decision(row):
     quotation_id = decision.get("quotation_id")
     rfq_id = decision.get("rfq_id")
 
+    supplier_tokens = frozenset()
+    has_quotation = False
+    quotation_rfq_id = None
     if quotation_id is not None:
         quotation = get_quotation_by_id(quotation_id)
         if quotation:
+            has_quotation = True
+            quotation_rfq_id = quotation.get("rfq_id")
             costs = calculate_quotation_cost(quotation)
             source_info = get_quotation_source_info(quotation.get("source_channel"))
+            supplier_tokens = extract_supplier_spec_tokens(
+                quotation.get("material"),
+                quotation.get("original_message"),
+            )
             decision["material"] = quotation.get("material")
             decision["supplier"] = quotation.get("supplier")
+            decision["supplier_specifications"] = (
+                ", ".join(sorted(supplier_tokens)) if supplier_tokens else None
+            )
             decision["quantity_kg"] = quotation.get("quantity_kg")
             decision["price_per_kg"] = quotation.get("price_per_kg")
             decision["gst"] = quotation.get("gst")
@@ -87,12 +100,25 @@ def _enrich_decision(row):
                 decision["on_time_percentage"] = None
                 decision["reliability_summary"] = "No delivery performance data recorded"
 
-    if rfq_id is not None:
-        rfq = get_rfq_by_id(rfq_id)
+    effective_rfq_id = rfq_id if rfq_id is not None else quotation_rfq_id
+    decision["linked_rfq_id"] = effective_rfq_id
+    decision["rfq_specifications"] = None
+    decision["spec_compatibility_status"] = "NOT_APPLICABLE"
+    decision["spec_compatibility_note"] = None
+    if effective_rfq_id is not None:
+        rfq = get_rfq_by_id(effective_rfq_id)
         if rfq:
             decision["rfq_material"] = rfq.get("material")
             decision["rfq_quantity"] = rfq.get("quantity")
             decision["rfq_required_by_date"] = rfq.get("required_by_date")
+            decision["rfq_specifications"] = rfq.get("specifications")
+            if has_quotation:
+                compat_status, compat_note = evaluate_rfq_spec_compatibility(
+                    supplier_tokens,
+                    rfq.get("specifications"),
+                )
+                decision["spec_compatibility_status"] = compat_status
+                decision["spec_compatibility_note"] = compat_note
 
     return decision
 
@@ -101,6 +127,7 @@ def format_approval_summary(decision):
     """Format an owner-facing purchase proposal summary, preserving typed quotation layout."""
 
     source_badge = decision.get("source_badge")
+    compat_status = decision.get("spec_compatibility_status")
     lines = [
         f"PURCHASE DECISION QUEUED (Decision #{decision['id']})",
         "",
@@ -112,6 +139,13 @@ def format_approval_summary(decision):
     lines.extend([
         f"Material: {decision.get('material')}",
         f"Quantity: {decision.get('quantity_kg')} kg",
+    ])
+    if compat_status == "UNVERIFIED":
+        rfq_ref_id = decision.get("linked_rfq_id") or decision.get("rfq_id")
+        lines.append(f"Supplier Specs: {decision.get('supplier_specifications') or 'Not specified by supplier'}")
+        lines.append(f"RFQ #{rfq_ref_id} Required Specs: {decision.get('rfq_specifications')}")
+        lines.append(f"Spec Review: {decision.get('spec_compatibility_note')}")
+    lines.extend([
         f"GST ({decision.get('gst')} / {decision.get('gst_status')}): ₹{decision.get('gst_amount')}",
         f"Transport: ₹{decision.get('transport')}",
         f"Total Cost: ₹{decision.get('estimated_total')}",

@@ -74,6 +74,43 @@ def extract_material_spec_tokens(text):
     return frozenset(tokens)
 
 
+def extract_supplier_spec_tokens(material=None, original_message=None):
+    """Extract normalized spec tokens strictly from supplier-provided quotation text."""
+
+    return extract_material_spec_tokens(material) | extract_material_spec_tokens(original_message)
+
+
+def evaluate_rfq_spec_compatibility(supplier_tokens, rfq_specifications):
+    """Compare supplier-stated tokens to RFQ requirements without invented engineering conversions.
+
+    Returns (status, note) where status is 'NOT_APPLICABLE', 'MATCHED', or 'UNVERIFIED'.
+    """
+
+    rfq_tokens = extract_material_spec_tokens(rfq_specifications)
+    if not rfq_tokens:
+        return "NOT_APPLICABLE", None
+
+    supplier_set = frozenset(supplier_tokens or ())
+    rfq_label = ", ".join(sorted(rfq_tokens))
+
+    if not supplier_set:
+        return (
+            "UNVERIFIED",
+            f"Compatibility unverified — requires owner review "
+            f"(supplier did not specify specifications; RFQ requires: {rfq_label}).",
+        )
+
+    if supplier_set == rfq_tokens:
+        return "MATCHED", None
+
+    sup_label = ", ".join(sorted(supplier_set))
+    return (
+        "UNVERIFIED",
+        f"Compatibility unverified — requires owner review "
+        f"(supplier stated: {sup_label}; RFQ requires: {rfq_label}).",
+    )
+
+
 def has_non_kg_unit_mismatch(original_message, quantity_kg):
     """Return True when a quotation uses a non-kg unit without kg pricing/quantity."""
 
